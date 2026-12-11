@@ -1,0 +1,186 @@
+"""Coarse leases, background sampling and pressure-only cooperative reclaim."""
+import json,mmap,threading,time,traceback
+from collections import OrderedDict
+from multiprocessing.connection import Listener
+from pathlib import Path
+from .budget import LeaseBudget,ReclaimPolicy,choose_yield
+
+class LeaseServer:
+    def __init__(self,socket,key,root,workers=14,limit=68,guard=1.5,gpu_index=0,memory_provider=None):
+        if memory_provider is None:
+            import pynvml
+            pynvml.nvmlInit();self.nvml=pynvml;self.device=pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
+            self.read_memory=lambda:self.nvml.nvmlDeviceGetMemoryInfo(self.device)
+        else:self.read_memory=memory_provider
+        self.root=Path(root);self.workers=workers;self.condition=threading.Condition()
+        self.ledger=LeaseBudget(limit,guard,0);self.policy=ReclaimPolicy(15,1);self.startup_policy=ReclaimPolicy(1,.05)
+        self.registered={};self.warmed=set();self.warm_calibration_done=False;self.waiters=OrderedDict();self.peaks={};self.handlers=[]
+        self.last_trim=0;self.closing=False;self.stop=threading.Event()
+        self.control_file=(self.root/'control.bin').open('w+b');self.control_file.truncate(2*workers)
+        self.control=mmap.mmap(self.control_file.fileno(),2*workers)
+        self.log=(self.root/'lease_events.jsonl').open('w',buffering=65536)
+        self.counts=dict(grants=0,denials=0,trims=0,released_GiB=0,trim_seconds=0,peak_active=0,
+            lease_requests=0,blocked_requests=0,wait_worker_seconds=0,forced_yields=0,
+            peak_model_calls_sampled=0,nvml_samples=0,external_calibrated_GiB=0)
+        self.memory=self.read_memory()
+        self.listener=Listener(str(socket),family='AF_UNIX',authkey=key)
+        threading.Thread(target=self.accept,daemon=True).start()
+        self.monitor=threading.Thread(target=self.sample,daemon=True);self.monitor.start()
+    def emit(self,kind,**values):
+        self.log.write(json.dumps(dict(epoch=time.time(),event=kind,committed_GiB=self.ledger.committed,**values))+'\n')
+    def sample(self):
+        flushed=0
+        while not self.stop.wait(.1):
+            try:memory=self.read_memory()
+            except Exception:continue
+            with self.condition:
+                if self.closing:return
+                self.memory=memory;self.counts['nvml_samples']+=1
+                busy=sum(self.control[self.workers:2*self.workers])
+                self.counts['peak_model_calls_sampled']=max(self.counts['peak_model_calls_sampled'],busy)
+                self.signal_pressure()
+                if time.monotonic()-flushed>1:self.log.flush();flushed=time.monotonic()
+                self.condition.notify_all()
+    def accept(self):
+        while not self.closing:
+            try:connection=self.listener.accept()
+            except (OSError,EOFError):return
+            with self.condition:
+                if self.closing:connection.close();return
+                handler=threading.Thread(target=self.serve,args=(connection,),daemon=True)
+                handler.start();self.handlers.append(handler)
+    def calibrate(self,stage):
+        self.memory=self.read_memory()
+        # Only called at barriers, with all workers' allocator reports fresh and
+        # no physical model evaluation in flight. Never infer this from stale R.
+        self.ledger.external=max(0,self.memory.used/2**30-sum(self.ledger.residents.values()))+.25
+        self.counts['external_calibrated_GiB']=self.ledger.external
+        self.emit('calibration',stage=stage,external_GiB=self.ledger.external)
+    def barrier(self,predicate):
+        deadline=time.monotonic()+300
+        while not predicate():
+            if self.closing:raise RuntimeError('Manager shutting down')
+            if time.monotonic()>deadline:raise TimeoutError('Startup barrier timeout')
+            self.condition.wait(.2)
+    def signal_pressure(self):
+        if not self.registered:return
+        now=time.monotonic();used=self.memory.used/2**30
+        oldest=max((now-v['begun'] for v in self.waiters.values()),default=0)
+        physical=used+self.ledger.guard>self.ledger.limit
+        if oldest>.1:
+            flags={p:self.control[r] for p,r in self.registered.items()}
+            busy={p:bool(self.control[self.workers+r]) for p,r in self.registered.items()}
+            pid=choose_yield(self.ledger.credits,self.ledger.residents,flags,set(self.waiters),busy)
+            if pid is not None:
+                self.control[self.registered[pid]]=2;self.counts['forced_yields']+=1
+        if not physical and oldest<.5:return
+        pending={p for p,r in self.registered.items() if self.control[r]==1}
+        if pending or now-self.last_trim<2:return
+        residents={p:(r,self.ledger.allocated[p]) for p,r in self.ledger.residents.items()
+            if physical or r-max(self.ledger.allocated[p],self.peaks.get(p,r))>.75 or
+            (p in self.waiters and now-self.waiters[p]['begun']>2) or
+            (p in self.warmed and not self.warm_calibration_done)}
+        policy=self.policy if self.warm_calibration_done else self.startup_policy
+        pid=policy.choose(residents,self.peaks,True,now,pending)
+        if pid is not None:
+            self.control[self.registered[pid]]=1;policy.mark(pid,now);self.last_trim=now
+            self.emit('request_trim',pid=pid,used_GiB=used)
+    def eligible(self,pid):
+        if not self.waiters:return False
+        first=next(iter(self.waiters));now=time.monotonic()
+        if first!=pid and now-self.waiters[first]['begun']>2:return False
+        used=self.memory.used/2**30
+        for other,request in self.waiters.items():
+            if other==pid:break
+            if self.ledger.can_fit(other,request['peak'],used):return False
+        return self.ledger.can_fit(pid,self.waiters[pid]['peak'],used)
+    def handle(self,q):
+        pid=q['pid'];op=q['operation']
+        if op=='register':
+            rank=q['rank']
+            if not 0<=rank<self.workers or rank in self.registered.values():raise ValueError('Duplicate or invalid rank')
+            self.registered[pid]=rank;self.ledger.report(pid,q['reserved'],q['allocated'])
+            if len(self.registered)==self.workers:self.calibrate('registered');self.condition.notify_all()
+            self.barrier(lambda:len(self.registered)==self.workers)
+            return dict(action='ready')
+        if pid not in self.registered:raise ValueError('Unregistered worker')
+        rank=self.registered[pid]
+        if op=='warm_done':
+            self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.warmed.add(pid)
+            deadline=time.monotonic()+300
+            while True:
+                if self.closing:raise RuntimeError('Manager shutting down')
+                pending_trim=any(self.control[r]==1 for r in self.registered.values())
+                if len(self.warmed)==self.workers and not pending_trim and not self.warm_calibration_done:
+                    self.calibrate('warmed');self.warm_calibration_done=True;self.condition.notify_all()
+                if self.warm_calibration_done:return dict(action='ready')
+                # Completed warmups remain responsive: their cached blocks may
+                # be needed to admit another worker's warmup.
+                if self.control[rank]==1:return dict(action='trim')
+                if time.monotonic()>deadline:raise TimeoutError('Warm barrier timeout')
+                self.condition.wait(.1)
+        if op=='trimmed':
+            self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.control[rank]=0
+            self.counts['trims']+=1;self.counts['released_GiB']+=q['released_GiB'];self.counts['trim_seconds']+=q['trim_seconds']
+            self.emit('trimmed',pid=pid,released_GiB=q['released_GiB'],seconds=q['trim_seconds'])
+            self.condition.notify_all();return dict(action='ok')
+        if op!='lease':raise ValueError('Unknown operation')
+        self.counts['lease_requests']+=1
+        self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.peaks[pid]=q['peak']
+        if self.control[rank]==2:self.control[rank]=0
+        begun=time.monotonic();blocked=False
+        self.waiters[pid]=dict(peak=q['peak'],begun=begun)
+        while True:
+            if self.closing:raise RuntimeError('Manager shutting down')
+            if self.control[rank]==1:
+                self.waiters.pop(pid,None);return dict(action='trim')
+            if self.eligible(pid):
+                granted=self.ledger.try_lease(pid,q['peak'],q['reserved'],q['allocated'],self.memory.used/2**30)
+                if not granted:raise RuntimeError('Eligible lease failed atomic accounting check')
+                self.waiters.pop(pid);self.counts['grants']+=1
+                self.counts['wait_worker_seconds']+=time.monotonic()-begun
+                self.counts['peak_active']=max(self.counts['peak_active'],len(self.ledger.credits))
+                self.emit('grant',pid=pid,credit_GiB=self.ledger.credits[pid],wait_seconds=time.monotonic()-begun)
+                self.condition.notify_all()
+                return dict(action='grant',credit=self.ledger.credits[pid],duration=1.0,calls=8)
+            if not blocked:
+                self.counts['denials']+=1;self.counts['blocked_requests']+=1;blocked=True
+            if time.monotonic()-begun>300:raise TimeoutError('Lease admission timeout')
+            self.signal_pressure();self.condition.wait(.1)
+    def serve(self,connection):
+        pid=None
+        try:
+            while True:
+                q=connection.recv();pid=q['pid']
+                with self.condition:reply=self.handle(q)
+                connection.send(reply)
+        except (EOFError,ConnectionResetError,BrokenPipeError):pass
+        except Exception as exc:
+            with self.condition:
+                if not self.closing:self.emit('error',pid=pid,error=traceback.format_exc())
+            try:connection.send(dict(action='error',error=repr(exc)))
+            except (OSError,EOFError):pass
+        finally:
+            with self.condition:
+                if pid is not None:
+                    rank=self.registered.pop(pid,None)
+                    if rank is not None:self.control[rank]=0;self.control[self.workers+rank]=0
+                    self.ledger.remove(pid);self.waiters.pop(pid,None);self.condition.notify_all()
+            connection.close()
+    def finish(self):
+        self.stop.set();self.monitor.join(2)
+        with self.condition:
+            self.closing=True;self.condition.notify_all();self.listener.close()
+        for handler in self.handlers:handler.join(timeout=1)
+        with self.condition:
+            self.log.flush()
+            clients=[json.loads(p.read_text()) for p in self.root.glob('lease_stats_rank*.json')]
+            self.counts['model_calls']=sum(s['model_calls'] for s in clients)
+            self.counts['fast_path_calls']=sum(s['fast_path_calls'] for s in clients)
+            self.counts['policy']=dict(limit_GiB=self.ledger.limit,guard_GiB=self.ledger.guard,lease_seconds=1,lease_calls=8,
+                per_worker_trim_cooldown_seconds=15,global_min_trim_interval_seconds=2,
+                warm_barrier_min_reclaim_GiB=.05,warm_barrier_trim_cooldown_seconds=1,
+                accounting='max(actual usage, calibrated overhead + resident/lease commitments) + new growth + guard',
+                peak_active_definition='leased workers, not necessarily simultaneous physical model calls',denials_definition='blocked lease requests, not client retry polls')
+            (self.root/'manager_summary.json').write_text(json.dumps(self.counts,indent=2))
+            self.log.close();self.control.close();self.control_file.close()

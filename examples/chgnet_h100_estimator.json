@@ -1,0 +1,7 @@
+{
+  "graph_model": {
+    "coefficients_GiB": [0.06738553508701128, 0.0, 0.719550527154336, 0.8425745679274027],
+    "train_max_positive_residual_GiB": 0.028936027991176783
+  },
+  "description": "Experimental CHGNet/H100 calibration. Features are [1, atoms/512, edges/10000, angles/10000]. Calibrate and validate for your model, precision, graph cutoffs and hardware."
+}

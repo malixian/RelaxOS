@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relaxos"
+version = "0.1.0"
+description = "Resource-aware GPU memory management for multi-process crystal relaxation."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["atomistic", "crystal-relaxation", "gpu-memory", "multiprocessing"]
+
+[project.optional-dependencies]
+gpu = ["torch>=2.10", "nvidia-ml-py>=13"]
+
+[project.urls]
+Repository = "https://github.com/malixian/RelaxOS"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
