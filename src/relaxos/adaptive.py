@@ -30,7 +30,47 @@ class GraphCost:
         self.factor *= max(1, observed / predicted)
 
 
-def plan_cohort(items, budget_gib, model, atom_ceiling=None):
+def bootstrap_capacity(*,free,resident,predicted,observed,context,ceiling,useful_workers):
+    """Bound early staffing by guarded graph peaks and observed CUDA overhead.
+
+    GraphCost already includes its prediction margin; do not multiply that margin
+    a second time. The measured peak receives a separate 25% uncertainty margin.
+    """
+    values=(free,resident,predicted,observed,context)
+    if any(not math.isfinite(x) or x<0 for x in values) or ceiling<1 or useful_workers<1:
+        raise ValueError('Invalid bootstrap observations')
+    per_worker=max(predicted,observed*1.25)+context+.25
+    return max(1,min(ceiling,useful_workers,math.floor((free+resident)/per_worker)))
+
+
+def _item_bound(items,model):
+    """Fractional knapsack upper bound: every crystal is available at most once."""
+    base=model.predict(0,0,0)
+    ranked=sorted(((model.predict(x['natoms'],x['edges'],x['angles'])-base)/x['natoms'],
+                   x['natoms']) for x in items)[::-1]
+    def bound(atoms):
+        cost=base
+        for density,count in ranked:
+            take=min(atoms,count)
+            cost+=take*density;atoms-=take
+            if atoms<=0:break
+        return cost
+    return bound
+
+
+def forecast_cohort_peak(items,atom_cap,slots,model,lookahead=256):
+    """Operational staffing forecast over planned contiguous candidate windows.
+
+    It forecasts initial graphs, not future relaxed geometries or a hard VRAM
+    limit. Runtime leases remain responsible for every actual model call.
+    """
+    if not items or atom_cap<1 or slots<1 or lookahead<1:
+        raise ValueError('Invalid staffing forecast')
+    width=min(lookahead,math.ceil(len(items)/slots))
+    return max(_item_bound(items[i:i+width],model)(atom_cap) for i in range(0,len(items),width))
+
+
+def plan_cohort(items, budget_gib, model, atom_ceiling=None,cohort_batches=4,lookahead=64,bound_items=False):
     """Pack a prefix conservatively using worst graph density in a short lookahead.
 
     Cohorts contain up to four atom budgets, allowing native inflight refill.
@@ -39,10 +79,12 @@ def plan_cohort(items, budget_gib, model, atom_ceiling=None):
     """
     if not math.isfinite(budget_gib) or budget_gib <= 0:
         raise ValueError('Invalid batch memory budget')
+    if not isinstance(cohort_batches,int) or cohort_batches<1 or not isinstance(lookahead,int) or lookahead<1:
+        raise ValueError('Invalid cohort limits')
     if not items:
         return None
     # Bounded lookahead keeps scheduling overhead independent of dataset length.
-    candidates = items[:64]
+    candidates = items[:lookahead]
     for item in candidates:
         n = item['natoms']
         if not isinstance(n, int) or isinstance(n, bool) or n < 1:
@@ -51,6 +93,28 @@ def plan_cohort(items, budget_gib, model, atom_ceiling=None):
     base = model.predict(0, 0, 0)
     if budget_gib < base:
         return None
+    if bound_items:
+        accepted=candidates
+        while accepted:
+            bound=_item_bound(accepted,model)
+            lo,hi=0,sum(x['natoms'] for x in accepted)
+            if atom_ceiling is not None:hi=min(hi,int(atom_ceiling))
+            while lo<hi:
+                middle=(lo+hi+1)//2
+                if bound(middle)<=budget_gib:lo=middle
+                else:hi=middle-1
+            cap=lo
+            invalid=next((i for i,x in enumerate(accepted) if x['natoms']>cap),None)
+            if invalid is None:break
+            if invalid==0:
+                if len(accepted)==1:return None
+                accepted=accepted[:1]
+            else:accepted=accepted[:invalid]
+        chosen=[];atoms=0
+        for item in accepted:
+            if atoms+item['natoms']>cap*cohort_batches:break
+            chosen.append(item);atoms+=item['natoms']
+        return dict(items=chosen,max_atoms=cap,budget_gib=budget_gib,predicted_gib=bound(cap))
     cap, edge_density, angle_density, accepted = 0, 0, 0, []
     for candidate in candidates:
         prefix = accepted+[candidate]
@@ -69,7 +133,7 @@ def plan_cohort(items, budget_gib, model, atom_ceiling=None):
         return None
     chosen, atoms = [], 0
     for item in accepted:
-        if item['natoms'] > cap or atoms + item['natoms'] > cap * 4:
+        if item['natoms'] > cap or atoms + item['natoms'] > cap * cohort_batches:
             break
         chosen.append(item)
         atoms += item['natoms']

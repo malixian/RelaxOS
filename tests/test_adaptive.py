@@ -1,10 +1,50 @@
 import math
 import unittest
+import itertools
 
-from relaxos.adaptive import GraphCost, RefillPolicy, PoolPolicy, plan_cohort
+from relaxos.adaptive import GraphCost, RefillPolicy, PoolPolicy, plan_cohort, bootstrap_capacity,forecast_cohort_peak
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_staffing_forecast_uses_finite_planned_cohorts(self):
+        model=GraphCost((0,0,1,1),0)
+        items=[self.item('a',1,1000,3000),self.item('b',100,0,0),
+               self.item('c',1,1000,3000),self.item('d',100,0,0)]
+        self.assertAlmostEqual(forecast_cohort_peak(items,100,2,model),.75)
+    def test_bounded_graph_density_does_not_duplicate_one_dense_crystal(self):
+        items=[self.item(str(i),1,0,0) for i in range(100)]
+        items[0].update(edges=1000,angles=3000)
+        model=GraphCost((0,0,1,1),0)
+        old=plan_cohort(items,1,model)
+        new=plan_cohort(items,1,model,bound_items=True,lookahead=128)
+        self.assertEqual(old['max_atoms'],1)
+        self.assertEqual(new['max_atoms'],100)
+        self.assertLessEqual(new['predicted_gib'],1)
+
+    def test_bounded_plan_upper_bounds_every_possible_subset(self):
+        items=[self.item('a',1,10,40),self.item('b',2,20,20),
+               self.item('c',3,30,50),self.item('d',4,40,30)]
+        model=GraphCost((0,0,10,10),0)
+        plan=plan_cohort(items,.4,model,bound_items=True)
+        for size in range(1,len(plan['items'])+1):
+            for subset in itertools.combinations(plan['items'],size):
+                atoms=sum(x['natoms'] for x in subset)
+                if atoms<=plan['max_atoms']:
+                    predicted=model.predict(atoms,sum(x['edges'] for x in subset),sum(x['angles'] for x in subset))
+                    self.assertLessEqual(predicted,plan['predicted_gib']+1e-9)
+                    self.assertLessEqual(predicted,.4+1e-9)
+    def test_bootstrap_counts_context_and_existing_first_worker(self):
+        self.assertEqual(bootstrap_capacity(free=70,resident=3,predicted=7.3,
+            observed=3,context=1.3,ceiling=32,useful_workers=40),8)
+        self.assertEqual(bootstrap_capacity(free=1,resident=1,predicted=7.3,
+            observed=3,context=1.3,ceiling=32,useful_workers=40),1)
+
+    def test_large_cohorts_amortize_tail_without_increasing_simultaneous_atoms(self):
+        items=[self.item(str(i)) for i in range(200)]
+        short=plan_cohort(items,3,GraphCost(),500)
+        long=plan_cohort(items,3,GraphCost(),500,cohort_batches=16,lookahead=256)
+        self.assertGreater(len(long['items']),len(short['items']))
+        self.assertEqual(long['max_atoms'],short['max_atoms'])
     def item(self, name, atoms=100, edges=1000, angles=3000):
         return dict(id=name, path=name, natoms=atoms, edges=edges, angles=angles)
 

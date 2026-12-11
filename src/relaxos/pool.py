@@ -10,7 +10,7 @@ import traceback
 from multiprocessing.connection import wait
 from pathlib import Path
 
-from .adaptive import GraphCost, PoolPolicy, RefillPolicy, plan_cohort
+from .adaptive import GraphCost, PoolPolicy, RefillPolicy, plan_cohort, bootstrap_capacity,forecast_cohort_peak
 
 
 def _worker_main(connection, factory, context, environment):
@@ -21,7 +21,8 @@ def _worker_main(connection, factory, context, environment):
         os.environ.setdefault('MKL_NUM_THREADS', '1')
         module, name = factory.split(':', 1)
         runner = getattr(importlib.import_module(module), name)(context)
-        connection.send(dict(event='ready', pid=os.getpid(), memory=runner.memory()))
+        connection.send(dict(event='ready', pid=os.getpid(), memory=runner.memory(),
+                             supports_profile=hasattr(runner,'profile')))
         while True:
             while not connection.poll(.1):
                 # A hot standby still owns caches and must cooperate with the
@@ -32,6 +33,12 @@ def _worker_main(connection, factory, context, environment):
             if message is None:
                 break
             begun = time.monotonic()
+            if message.get('operation')=='profile':
+                metrics=runner.profile(message['items'],message['config'])
+                if hasattr(runner,'idle'):runner.idle()
+                connection.send(dict(event='profiled',metrics=metrics,seconds=time.monotonic()-begun,
+                                     memory=runner.memory()))
+                continue
             result = runner.run(message['items'], message['config'])
             if hasattr(runner, 'idle'):
                 runner.idle()
@@ -67,7 +74,7 @@ class AdaptivePool:
     """
 
     def __init__(self, factory, resource, root, context=None, ceiling=None,
-                 model=None, timeout=600):
+                 model=None, timeout=600,start_method='spawn',preload=()):
         self.factory, self.resource = factory, resource
         self.root = Path(root)
         self.context = context or {}
@@ -77,10 +84,14 @@ class AdaptivePool:
         if self.ceiling < 1 or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('Invalid pool limits')
         self.processes, self.workers = [], []
-        self.ctx = mp.get_context('spawn')
+        self.ctx = mp.get_context(start_method)
+        if start_method=='forkserver' and preload:
+            self.ctx.set_forkserver_preload(list(preload))
         self.startup_gib = 0
         self.completed = set()
         self.events = None
+        self.cohort_batches,self.lookahead=4,64
+        self.bound_items=False
 
     def emit(self, event, **values):
         self.events.write(json.dumps(dict(event=event, epoch=time.time(), **values))+'\n')
@@ -116,9 +127,70 @@ class AdaptivePool:
         if message['event'] != 'ready':
             raise RuntimeError('Invalid worker initialization response')
         after = self.resource.snapshot()
+        worker['supports_profile']=message.get('supports_profile',False)
         self.startup_gib = max(self.startup_gib,
             after['used_gib']-before['used_gib'], worker['memory']['peak_gib'])
         self.emit('ready', rank=rank, pid=process.pid, startup_gib=self.startup_gib)
+
+    def _profile(self,worker,items,config):
+        worker['pipe'].send(dict(operation='profile',items=items,config=config))
+        if not worker['pipe'].poll(self.timeout):raise TimeoutError('Warmup profile timed out')
+        message=self._receive(worker)
+        if message['event']!='profiled':raise RuntimeError('Invalid warmup profile response')
+        self.emit('profiled',rank=worker['rank'],seconds=message['seconds'],memory=message['memory'])
+        return message
+
+    def _bootstrap(self,pending,plan,policy):
+        first=self.workers[0]
+        if not first['supports_profile'] or plan is None:return None
+        # A disposable short native run measures allocation without waiting for
+        # an entire 100-step production cohort before each new initialization.
+        probe=[];atoms=0
+        for item in plan['items']:
+            if atoms+item['natoms']>plan['max_atoms']:break
+            probe.append(item);atoms+=item['natoms']
+        config={k:v for k,v in plan.items() if k!='items'}
+        config['refill']=1
+        before=first['memory']['reserved_gib']
+        self._profile(first,probe,config)
+        snapshot=self.resource.snapshot()
+        observed=first['memory']['peak_gib']
+        context=max(0,self.startup_gib-before)
+        useful=max(1,math.ceil(sum(x['natoms'] for x in pending)/(plan['max_atoms']*8)))
+        target=bootstrap_capacity(free=snapshot['free_budget_gib'],resident=first['memory']['reserved_gib'],
+            predicted=plan['predicted_gib'],observed=observed,context=context,
+            ceiling=policy.ceiling,useful_workers=useful)
+        predicted=plan['predicted_gib'];seen=set()
+        for _ in range(4):
+            predicted=forecast_cohort_peak(pending,plan['max_atoms'],2*target,self.model)
+            capacity=bootstrap_capacity(free=snapshot['free_budget_gib'],resident=first['memory']['reserved_gib'],
+                predicted=predicted,observed=observed,context=context,
+                ceiling=policy.ceiling,useful_workers=useful)
+            if capacity==target:break
+            if capacity in seen:
+                target=min(target,capacity);break
+            seen.add(target);target=capacity
+        self.emit('bootstrap_target',target=target,observed_peak_gib=observed,
+                  predicted_peak_gib=predicted,seed_peak_gib=plan['predicted_gib'],context_gib=context)
+        while len(self.workers)<target:
+            snapshot=self.resource.snapshot()
+            needed=max(predicted,observed*1.25)+context+.25
+            if snapshot['free_budget_gib']<needed:break
+            self._start()
+            self._profile(self.workers[-1],probe,dict(config,_profile_steps=1))
+            observed=max(observed,self.workers[-1]['memory']['peak_gib'])
+        policy.active=len(self.workers)
+        self.cohort_batches,self.lookahead=16,256
+        self.bound_items=True
+        snapshot=self.resource.snapshot()
+        budget=min(snapshot['residents'].get(w['process'].pid,w['memory']['reserved_gib'])
+                   +snapshot['free_budget_gib']/policy.active for w in self.workers)
+        # Grow only one geometric rung after a low-memory warmup; the exact
+        # candidate-count bound still caps growth within the assigned budget.
+        cap=math.ceil(plan['max_atoms']*math.sqrt(2)) if observed<plan['predicted_gib']*.5 else plan['max_atoms']
+        steady=plan_cohort(pending,budget,self.model,atom_ceiling=cap,
+                           lookahead=self.lookahead,bound_items=True)
+        return steady['max_atoms'] if steady else plan['max_atoms']
 
     def _save_result(self, worker, message, plan, output):
         rows = message['result']['rows']
@@ -163,9 +235,11 @@ class AdaptivePool:
                 cap = max(atom_target, pending[0]['natoms'])
                 # Reserve a fair input share for every currently idle worker,
                 # including a newly initialized worker near the dataset tail.
-                slots = min(len(idle)-index, max_jobs-issued)
+                slots = max_jobs-issued
                 share = math.ceil(len(pending)/slots)
-                plan = plan_cohort(pending[:share], budgets[w['rank']], self.model, cap)
+                plan = plan_cohort(pending[:share], budgets[w['rank']], self.model, cap,
+                                   cohort_batches=self.cohort_batches,lookahead=self.lookahead,
+                                   bound_items=self.bound_items)
                 if plan is None:
                     continue
                 plan['refill'] = w['refill'].frequency
@@ -241,6 +315,8 @@ class AdaptivePool:
                 bootstrap = plan_cohort(pending, max(.01, snapshot['free_budget_gib']*.1), self.model)
                 if bootstrap is not None:
                     atom_target = bootstrap['max_atoms']
+                profiled_target=self._bootstrap(pending,bootstrap,policy)
+                if profiled_target is not None:atom_target=profiled_target
                 while pending:
                     rate, jobs, pressure = self._epoch(pending, policy.active, atom_target, output)
                     if hasattr(self.resource, 'update_prediction'):

@@ -30,6 +30,11 @@ class CHGNetRunner:
     def close(self):
         self.client.close()
 
+    def profile(self,items,config):
+        # Fresh data and a disposable optimizer; these rows are never published.
+        # Production calls never receive _warmup_steps and retain max_steps=100.
+        return self.run(items,dict(config,_warmup_steps=config.get('_profile_steps',5)))['metrics']
+
     def run(self, items, config):
         from ase.io import read
         from nvalchemi.data import AtomicData
@@ -100,7 +105,7 @@ class CHGNetRunner:
                     refill_seconds += time.perf_counter()-begun
 
         sampler = SizeAwareSampler(Dataset(), max_atoms=config['max_atoms']+3, shuffle=False)
-        fire = ASECompatibleFIRE(model=self.model, dt=.1, n_steps=100,
+        fire = ASECompatibleFIRE(model=self.model, dt=.1, n_steps=config.get('_warmup_steps',100),
                                  convergence_hook=ConvergenceHook.from_fmax(.1))
         stage = Stage([(0, fire)], sampler=sampler, sinks=[Sink()], refill_frequency=config['refill'])
         before = dict(self.client.stats)

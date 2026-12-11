@@ -1,5 +1,6 @@
 import json
 import multiprocessing
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,16 @@ from pool_fixtures import Memory
 
 
 class PoolTests(unittest.TestCase):
+    @unittest.skipUnless('forkserver' in multiprocessing.get_all_start_methods(),'Linux forkserver transport')
+    def test_cpu_preloaded_forkserver_preserves_serial_pool_and_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            pool=AdaptivePool('pool_fixtures:ProfileRunner',Memory(),root,
+                context=dict(trace=str(root/'trace')),ceiling=2,start_method='forkserver')
+            summary=pool.run(self.items(80))
+            self.assertEqual(summary['completed'],80)
+            self.assertEqual(summary['workers_started'],2)
+            self.assertFalse(any(p.is_alive() for p in pool.processes))
     def items(self, count):
         return [dict(id=str(i), path=str(i), natoms=100, edges=1000, angles=3000)
                 for i in range(count)]
@@ -83,6 +94,32 @@ class PoolTests(unittest.TestCase):
             rows=[json.loads(x) for x in (root/'results.jsonl').read_text().splitlines()]
             self.assertEqual(summary['workers_started'],2)
             self.assertEqual(len({x['pid'] for x in rows}),2)
+
+    def test_profile_bootstraps_serial_workers_before_long_relaxation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            pool=AdaptivePool('pool_fixtures:ProfileRunner',Memory(),root,
+                              context=dict(trace=str(root/'trace')),ceiling=3)
+            pool.run(self.items(180))
+            events=[json.loads(x) for x in (root/'pool_events.jsonl').read_text().splitlines()]
+            first=next(i for i,x in enumerate(events) if x['event']=='dispatch')
+            ready=[x for x in events[:first] if x['event']=='ready']
+            self.assertEqual(len(ready),3)
+            trace=[json.loads(x) for x in (root/'trace').read_text().splitlines()]
+            self.assertEqual([x['steps'] for x in trace if x['event']=='profile'],[5,1,1])
+            self.assertFalse(any(p.is_alive() for p in pool.processes))
+
+    def test_large_cohorts_reserve_tail_for_workers_still_computing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            pool=AdaptivePool('pool_fixtures:ProfileRunner',Memory(),root,
+                              context=dict(trace=str(root/'trace')),ceiling=3)
+            pool.run(self.items(120))
+            events=[json.loads(x) for x in (root/'pool_events.jsonl').read_text().splitlines()]
+            dispatched=[x['count'] for x in events if x['event']=='dispatch']
+            # 120 items, 3 active workers, two waves: reserve work for all six
+            # slots instead of handing 40 items to each of the first three jobs.
+            self.assertLessEqual(max(dispatched),20)
 
 
 if __name__ == '__main__':

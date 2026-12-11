@@ -24,9 +24,9 @@ class Runner:
             raise RuntimeError('intentional initialization failure')
         self.event('init_end')
 
-    def event(self, kind):
+    def event(self, kind,**values):
         with Path(self.context['trace']).open('a') as f:
-            f.write(json.dumps(dict(event=kind, pid=os.getpid())) + '\n')
+            f.write(json.dumps(dict(event=kind, pid=os.getpid(),**values)) + '\n')
 
     def memory(self):
         return dict(reserved_gib=.5, peak_gib=1)
@@ -37,6 +37,7 @@ class Runner:
             Path(self.context['trace']).with_suffix('.ack').touch()
 
     def run(self, items, config):
+        if '_profile_steps' in config:raise RuntimeError('Warmup setting leaked into production')
         self.calls += 1
         time.sleep(.02)
         if any(x['id'] == 'fail' for x in items):
@@ -58,3 +59,18 @@ class Memory:
 
     def environment(self, rank):
         return {}
+
+
+class ProfileRunner(Runner):
+    def profile(self, items, config):
+        self.event('profile',steps=config.get('_profile_steps',5))
+        return dict(peak_allocated_gib=.7)
+
+
+class TorchProfileRunner(ProfileRunner):
+    def __init__(self,context):
+        import torch
+        if torch.cuda.is_initialized():raise RuntimeError('CUDA was inherited')
+        if not torch.equal(torch.ones(3,3)@torch.ones(3,3),torch.full((3,3),3.)):
+            raise RuntimeError('CPU tensor execution failed after preload')
+        super().__init__(context)
