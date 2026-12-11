@@ -41,6 +41,10 @@ Install the appropriate CUDA PyTorch build and scientific backend for your syste
 
 ## Integration
 
+For automatic worker count, atom budget and refill selection, see the
+[adaptive CHGNet pool](docs/adaptive-pool.md). The fixed-worker example below
+remains supported.
+
 Start one `LeaseServer` for a GPU, then launch the configured number of independent
 workers. Each worker uses the managed adapter in place of its existing model class:
 

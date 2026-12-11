@@ -12,6 +12,7 @@ class LeaseClient:
         self.connection=Client(os.environ['MANAGED_SOCKET'],family='AF_UNIX',authkey=bytes.fromhex(os.environ['MANAGED_KEY']))
         self.model=json.loads(Path(os.environ['MEMORY_ESTIMATOR']).read_text())['graph_model']
         self.credit=0;self.deadline=0;self.remaining=0;self.closed=False;self.saved=0
+        self.prediction_factor=1.0
         self.stats=dict(rank=self.rank,pid=self.pid,model_calls=0,fast_path_calls=0,lease_requests=0,
             lease_wait_seconds=0,trims=0,trim_seconds=0,released_GiB=0)
         # One startup synchronization, not one per evaluation.
@@ -36,11 +37,12 @@ class LeaseClient:
     def acquire(self,peak):
         while True:
             begun=time.perf_counter();self.stats['lease_requests']+=1
-            reply=self.send('lease',peak=peak)
+            reply=self.send('lease',peak=peak,prediction_factor=self.prediction_factor)
             self.stats['lease_wait_seconds']+=time.perf_counter()-begun
             if reply['action']=='trim':self.trim();continue
             if reply['action']!='grant':raise RuntimeError('Invalid lease reply')
             self.credit=reply['credit'];self.deadline=time.monotonic()+reply['duration'];self.remaining=reply['calls']
+            self.prediction_factor=reply.get('prediction_factor',1.0)
             return
     def assert_cpu_output(self,value):
         if isinstance(value,self.torch.Tensor) and value.is_cuda:
@@ -58,8 +60,9 @@ class LeaseClient:
         features=[1,sum(len(g.atomic_number) for g in items)/512,
             sum(len(g.atom_graph) for g in items)/10000,sum(len(g.bond_graph) for g in items)/10000]
         prediction=sum(a*b for a,b in zip(features,self.model['coefficients_GiB']))
-        prediction=1.25*(prediction+self.model['train_max_positive_residual_GiB'])+.25
+        prediction=self.prediction_factor*(1.25*(prediction+self.model['train_max_positive_residual_GiB'])+.25)
         self.stats['model_calls']+=1
+        self.stats['graph_atoms_total']=self.stats.get('graph_atoms_total',0)+int(features[1]*512)
         if self.stats['model_calls']==1:
             self.acquire(prediction)
             result=self.run_model(original,graphs,args,kwargs);self.assert_cpu_output(result)
@@ -85,6 +88,19 @@ class LeaseClient:
     def save(self):
         self.saved=time.monotonic()
         (self.root/f'lease_stats_rank{self.rank}.json').write_text(json.dumps(self.stats,indent=2))
+    def idle(self):
+        """Release a reusable lease at a completed dynamic-cohort boundary."""
+        self.torch.cuda.current_stream().synchronize()
+        if self.control[self.rank]==1:self.trim()
+        reply=self.send('idle')
+        if reply['action']!='ready':raise RuntimeError('Invalid idle reply')
+        self.credit=0;self.deadline=0;self.remaining=0
+        self.save()
+    def service_idle(self):
+        """Keep hot standby responsive without creating periodic RPC traffic."""
+        flag=self.control[self.rank]
+        if flag==1:self.trim();self.idle()
+        elif flag==2:self.idle()
     def close(self):
         if self.closed:return
         self.closed=True

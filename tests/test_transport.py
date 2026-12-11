@@ -8,6 +8,33 @@ from relaxos.server import LeaseServer
 
 @unittest.skipIf(sys.platform=='win32','AF_UNIX multiprocessing transport runs on the Linux worker host')
 class TransportTests(unittest.TestCase):
+    def test_dynamic_registration_does_not_wait_for_unstarted_slots(self):
+        with tempfile.TemporaryDirectory(prefix='relaxos_dynamic_') as folder:
+            root=Path(folder);key=b'dynamic-test';socket=root/'socket'
+            used=[3.0]
+            read=lambda:SimpleNamespace(used=int(used[0]*2**30),total=16*2**30)
+            manager=LeaseServer(socket,key,root,workers=8,limit=15,guard=1,
+                                memory_provider=read,dynamic=True)
+            c=Client(str(socket),family='AF_UNIX',authkey=key)
+            def send(op,**extra):
+                c.send(dict(operation=op,pid=123,rank=0,reserved=1,allocated=.5,**extra))
+                self.assertTrue(c.poll(2),'Dynamic worker waited for unstarted slots')
+                return c.recv()
+            try:
+                self.assertEqual(send('register')['action'],'ready')
+                manager.prediction_factor=2
+                grant=send('lease',peak=2,prediction_factor=1)
+                self.assertEqual(grant['prediction_factor'],2)
+                self.assertGreaterEqual(grant['credit'],4)
+                self.assertEqual(send('warm_done')['action'],'ready')
+                self.assertEqual(send('lease',peak=2)['action'],'grant')
+                with self.assertRaises(RuntimeError):manager.quiescent_snapshot()
+                self.assertEqual(send('idle')['action'],'ready')
+                snapshot=manager.quiescent_snapshot()
+                self.assertAlmostEqual(snapshot['committed_gib'],3.25)
+                self.assertEqual(snapshot['residents'],{123:1})
+            finally:
+                c.close();manager.finish()
     def test_warm_barrier_cooperates_with_cache_reclaim(self):
         self.warm_case(4,4,4,9)
     def test_small_warm_cache_can_be_reclaimed(self):
