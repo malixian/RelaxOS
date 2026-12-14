@@ -15,6 +15,8 @@ class LeaseServer:
         self.root=Path(root);self.workers=workers;self.condition=threading.Condition();self.dynamic=dynamic
         self.ledger=LeaseBudget(limit,guard,0);self.policy=ReclaimPolicy(15,1);self.startup_policy=ReclaimPolicy(1,.05)
         self.registered={};self.warmed=set();self.warm_calibration_done=dynamic;self.waiters=OrderedDict();self.peaks={};self.handlers=[]
+        self.startup_rank = None
+        self.startup_started = False
         self.last_trim=0;self.closing=False;self.stop=threading.Event()
         self.control_file=(self.root/'control.bin').open('w+b');self.control_file.truncate(2*workers)
         self.control=mmap.mmap(self.control_file.fileno(),2*workers)
@@ -27,6 +29,8 @@ class LeaseServer:
         self.peak_used_gib = self.memory.used / 2**30
         if self.gate:
             self.counts.update(throttles=0, pressure_yields=0)
+        if self.dynamic:
+            self.counts.update(startup_admissions=0, startup_denials=0, startup_cancellations=0)
         self.prediction_factor=1.0
         if dynamic:self.ledger.external=self.memory.used/2**30+.25
         self.listener=Listener(str(socket),family='AF_UNIX',authkey=key)
@@ -86,6 +90,65 @@ class LeaseServer:
                 if self.closing:connection.close();return
                 handler=threading.Thread(target=self.serve,args=(connection,),daemon=True)
                 handler.start();self.handlers.append(handler)
+    def try_reserve_startup(self, rank, gib):
+        """Atomically approve one speculative launch without a pool barrier."""
+        if type(rank) is not int or not 0 <= rank < self.workers or not math.isfinite(gib) or gib <= 0:
+            raise ValueError('Invalid startup rank or budget')
+        with self.condition:
+            if not self.dynamic or self.closing:
+                return False
+            self.memory = self.read_memory()
+            used = self.memory.used / 2**30
+            total = self.memory.total / 2**30
+            self.peak_used_gib = max(self.peak_used_gib, used)
+            projected = max(used, self.ledger.committed) + gib
+            if (self.startup_rank is not None or rank in self.registered.values()
+                    or self.waiters or (self.gate and self.gate.level)
+                    or used >= .80 * total or projected > .85 * total
+                    or projected + self.ledger.guard > self.ledger.limit):
+                self.counts['startup_denials'] += 1
+                self.emit('startup_denied', rank=rank, budget_GiB=gib, used_GiB=used)
+                return False
+            self.startup_rank = rank
+            self.startup_started = False
+            self.ledger.startup_gib = gib
+            self.counts['startup_admissions'] += 1
+            self.emit('startup_reserved', rank=rank, budget_GiB=gib, used_GiB=used)
+            return True
+
+    def finish_startup(self, rank):
+        with self.condition:
+            if self.startup_rank != rank:
+                raise RuntimeError('No matching startup reservation')
+            self.ledger.finish_startup()
+            self.startup_rank = None
+            self.emit('startup_finished', rank=rank)
+            self.condition.notify_all()
+
+    def startup_veto(self, rank, peak=None):
+        """A speculative child yields before registration or its first grant.
+
+        Never interrupt an active call or its graph-dependent credit top-ups.
+        Return an ordinary client failure so the controller can retire just the
+        speculative slot. This is a scheduling decision, not a server exception.
+        """
+        self.memory = self.read_memory()
+        used = self.memory.used / 2**30
+        self.peak_used_gib = max(self.peak_used_gib, used)
+        projected = (max(used, self.ledger.committed) if peak is None else
+                     self.ledger.projected(self.ledger.startup_pid, peak, used))
+        if self.waiters:
+            reason = 'production lease pending'
+        elif (self.gate and self.gate.level) or projected > .85 * self.memory.total / 2**30:
+            reason = 'GPU memory pressure'
+        elif projected + self.ledger.guard > self.ledger.limit:
+            reason = 'GPU byte budget exceeded'
+        else:
+            return None
+        self.counts['startup_cancellations'] += 1
+        self.emit('startup_cancelled', rank=rank, reason=reason, used_GiB=used)
+        return dict(action='error', error=f'Background startup cancelled: {reason}')
+
     def calibrate(self,stage):
         self.memory=self.read_memory()
         # Only called at barriers, with all workers' allocator reports fresh and
@@ -102,7 +165,8 @@ class LeaseServer:
     def quiescent_snapshot(self):
         """Controller-only calibration after every dispatched cohort is complete."""
         with self.condition:
-            if self.ledger.credits or self.waiters or any(self.control[self.workers:]):
+            if (self.startup_rank is not None or self.ledger.credits or self.waiters
+                    or any(self.control[self.workers:])):
                 raise RuntimeError('Workers must be idle before pool reconfiguration')
             deadline=time.monotonic()+5
             while any(self.control[r]==1 for r in self.registered.values()):
@@ -160,14 +224,30 @@ class LeaseServer:
             if other==pid:break
             if self.ledger.can_fit(other,request['peak'],used):return False
         return self.ledger.can_fit(pid,self.waiters[pid]['peak'],used)
-    def handle(self,q):
+    def handle(self,q,peer_closed=None):
         pid=q['pid'];op=q['operation']
         if op=='register':
             rank=q['rank']
             if pid in self.registered or not 0<=rank<self.workers or rank in self.registered.values():raise ValueError('Duplicate or invalid rank')
-            if self.dynamic and (self.ledger.credits or self.waiters or any(self.control[self.workers:])):
+            background = self.startup_rank == rank
+            if self.dynamic and not background and (self.startup_rank is not None
+                    or self.ledger.credits or self.waiters or any(self.control[self.workers:])):
                 raise RuntimeError('Dynamic initialization requires quiescent workers')
+            if background:
+                veto = self.startup_veto(rank)
+                if veto:
+                    return veto
+            if self.dynamic:
+                # A later process reusing the rank writes the same stats path.
+                # Preserve the previous holder's calls in the final summary.
+                previous = self.root/f'lease_stats_rank{rank}.json'
+                if previous.is_file():
+                    previous.rename(self.root/f'lease_stats_rank{rank}_{time.time_ns()}.json')
             self.registered[pid]=rank;self.ledger.report(pid,q['reserved'],q['allocated'])
+            if background:
+                self.ledger.startup_pid = pid
+                self.emit('startup_registered', rank=rank, pid=pid)
+                return dict(action='ready')
             if self.dynamic:
                 self.calibrate('dynamic_registered');return dict(action='ready')
             if len(self.registered)==self.workers:self.calibrate('registered');self.condition.notify_all()
@@ -209,17 +289,27 @@ class LeaseServer:
         self.counts['lease_requests']+=1
         self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.peaks[pid]=q['peak']
         if self.control[rank]==2:self.control[rank]=0
+        if rank == self.startup_rank and not self.startup_started:
+            veto = self.startup_veto(rank, q['peak'])
+            if veto:
+                return veto
         begun=time.monotonic();blocked=False
         if self.waiters:
             self.condition.notify_all()
         self.waiters[pid]=dict(peak=q['peak'],begun=begun)
         while True:
             if self.closing:raise RuntimeError('Manager shutting down')
+            # Clients send exactly one request and wait for its response.
+            # Readability while blocked means the controller closed the child.
+            if blocked and peer_closed and peer_closed():
+                raise EOFError
             if self.control[rank]==1:
                 self.waiters.pop(pid,None);return dict(action='trim')
             if self.eligible(pid):
                 granted=self.ledger.try_lease(pid,q['peak'],q['reserved'],q['allocated'],self.memory.used/2**30)
                 if not granted:raise RuntimeError('Eligible lease failed atomic accounting check')
+                if rank == self.startup_rank:
+                    self.startup_started = True
                 self.waiters.pop(pid);self.counts['grants']+=1
                 self.counts['wait_worker_seconds']+=time.monotonic()-begun
                 self.counts['peak_active']=max(self.counts['peak_active'],len(self.ledger.credits))
@@ -231,12 +321,28 @@ class LeaseServer:
                 self.counts['denials']+=1;self.counts['blocked_requests']+=1;blocked=True
             if time.monotonic()-begun>300:raise TimeoutError('Lease admission timeout')
             self.signal_pressure();self.condition.wait(.1)
+    def disconnect(self, pid):
+        """Called with the condition held. Slots and PIDs can both be reused."""
+        rank = self.registered.pop(pid, None)
+        if rank is not None:
+            self.control[rank] = 0
+            self.control[self.workers + rank] = 0
+        if self.ledger.startup_pid == pid:
+            self.ledger.startup_pid = None
+        self.warmed.discard(pid)
+        self.peaks.pop(pid, None)
+        self.policy.last.pop(pid, None)
+        self.startup_policy.last.pop(pid, None)
+        self.ledger.remove(pid)
+        self.waiters.pop(pid, None)
+        self.condition.notify_all()
+
     def serve(self,connection):
         pid=None
         try:
             while True:
                 q=connection.recv();pid=q['pid']
-                with self.condition:reply=self.handle(q)
+                with self.condition:reply=self.handle(q, connection.poll)
                 connection.send(reply)
         except (EOFError,ConnectionResetError,BrokenPipeError):pass
         except Exception as exc:
@@ -247,9 +353,7 @@ class LeaseServer:
         finally:
             with self.condition:
                 if pid is not None:
-                    rank=self.registered.pop(pid,None)
-                    if rank is not None:self.control[rank]=0;self.control[self.workers+rank]=0
-                    self.ledger.remove(pid);self.waiters.pop(pid,None);self.condition.notify_all()
+                    self.disconnect(pid)
             connection.close()
     def finish(self):
         self.stop.set();self.monitor.join(2)
@@ -264,7 +368,7 @@ class LeaseServer:
             self.counts['policy']=dict(limit_GiB=self.ledger.limit,guard_GiB=self.ledger.guard,lease_seconds=1,lease_calls=8,
                 per_worker_trim_cooldown_seconds=15,global_min_trim_interval_seconds=2,
                 warm_barrier_min_reclaim_GiB=.05,warm_barrier_trim_cooldown_seconds=1,
-                accounting='max(actual usage, calibrated overhead + resident/lease commitments) + new growth + guard',
+                accounting='max(physical usage + growth, projected commitments including startup) + guard',
                 peak_active_definition='leased workers, not necessarily simultaneous physical model calls',denials_definition='blocked lease requests, not client retry polls')
             if self.gate:
                 self.counts['policy']['critical_fallback_min_reclaim_GiB'] = self.startup_policy.min_reclaim

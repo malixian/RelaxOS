@@ -6,12 +6,51 @@ Use a single NVIDIA GPU on Linux with the [tested NVALCHEMI fork](https://github
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m relaxos.run_mace \
   --manifest paths.json --checkpoint /models/2023-12-03-mace-128-L1_epoch-199.model \
   --gpu 7 --initial-workers 10 --initial-atoms 512 --ceiling 16 \
-  --batched-frechet --output runs/mace-01
+  --batched-frechet --max-standby 2 --output runs/mace-01
 ```
 
 This adapter targets MACE-MP-0 medium with a 6 Å cutoff and FP32 cuEquivariance, without torch.compile. FIRE uses dt=0.1, 100 steps and a 0.1 generalized force threshold with zero-pressure Frechet cell relaxation. The three virtual cell nodes per crystal are excluded from the physical graph. Native sampler metadata counts these nodes, so the effective physical batch can be smaller than the requested target. Refill is fixed at 1 for this experiment. Each worker builds and retains its own model.
 
 The optional `--batched-frechet` path decodes the log-strain matrices together in FP64 and packs a contiguous physical batch for MACE. A single vector-Jacobian product projects the stresses back to the independent cell degrees of freedom. The cache holds up to eight index layouts. Positions, topology and gradients are recomputed. Omit the flag to use the reference per-crystal NVALCHEMI transformations.
+
+## Model initialization and standby workers
+
+The MACE CLI enables the conversion cache and allows up to two speculative workers
+by default. The total number of processes, including standbys, must fit within
+`--ceiling`. No extra standby is required at bootstrap. For a synchronous
+comparison use `--max-standby 0`, and add `--no-model-cache` to repeat the
+checkpoint conversion in every worker. The Python `ElasticPool` API defaults
+to synchronous growth for compatibility with custom resources.
+
+1. The first worker loads the trusted checkpoint, converts to FP32 cuEq on its GPU
+   and atomically publishes a serialized inner model in a private temporary directory.
+   The CLI prefers Linux shared memory and cleans up after pool shutdown. Readers
+   check the checkpoint fingerprint and payload checksum, restore both fused convolution
+   bindings if needed and place their own model on CUDA. Missing or corrupt artifacts
+   fall back to the original conversion. OOM and device placement failures propagate.
+   Each process retains its own CUDA context, weights, allocator and batch state.
+2. After dispatch the controller estimates how many starts can fit into the previous
+   wave's duration and the remaining workload. The first wave can try one. It
+   subtracts projected growth of running batches before budgeting speculative starts.
+   A short tail, pressure, a pending production request or insufficient bytes can
+   suppress a start. Workers already in the pool count toward the target.
+3. The controller reserves bytes before spawning each extra process. At most one
+   starts at a time. The service counts the reservation once against that worker's
+   allocator and leases and keeps the unreported overhead until the next idle
+   calibration. It checks pressure again at registration and first admission.
+   The controller reads production and warmup pipes together. It only activates
+   a warmed process at a wave boundary, after rechecking the additional bytes.
+   If a start overruns the wave, the remaining wait is recorded as `standby_wait`.
+4. Pressure or a rejected trial can retire unused speculative workers. A pressure
+   cancellation can be retried on a later wave. Other speculative worker failures
+   disable further prewarming for the run. Failures in production remain fatal.
+   With a positive standby limit, an unsuccessful speculation never triggers a
+   blocking cold start at the same boundary.
+
+Inspect `standby_plan`, `standby_start`, `standby_ready`, `standby_promoted`,
+`standby_retired`, `standby_cancelled` and `standby_failed` in `pool_events.jsonl`.
+The `profiled` records include `memory.model_cache` and `memory.model_init_seconds`.
+The manager summary reports admissions, denials and pressure cancellations.
 
 ## Two control intervals
 
@@ -26,6 +65,39 @@ Admission charges the larger of board usage and estimated committed bytes, then 
 ## Evidence
 
 `results.jsonl` stores completed cohorts by stable input ID. `pool_events.jsonl` records the requested and effective atom budgets, per-wave decisions and telemetry. `lease_events.jsonl` and `manager_summary.json` distinguish memory pressure, blocked requests and cache trims. Use completed structures divided by the time from first production dispatch to last cohort completion to compare relaxation throughput. Include intermediate worker starts in that time. The controller's atom-step rate is a tuning signal and is not a count of finished crystals per second.
+
+## Small H100 cache and overlap test on 2026-12-14
+
+These runs used a shared H100 without MPS. The test harness measured the NVML
+increment above the pre-run board reading against a 5.25 GiB test budget, with
+a separate physical guard at 3.9875 GiB of growth or 93% board usage and a
+0.75 GiB Torch allocator cap per worker. This is a test fixture. The production
+CLI always considers the entire board and would suppress background expansion
+at the high initial occupancy of this shared card.
+
+All runs processed the same ordered first 50 CIFs with the batched Frechet
+path, refill 1 and 100 FIRE steps maximum. The first worker received 18
+structures at an atom target of 64. The next wave split the remaining inputs
+8 and 24 across two workers with effective targets of 88 and 100 to accommodate
+larger structures. Wall time includes pool initialization and shutdown with
+precomputed graph metadata. The gap measures the interval between the first
+cohort completion and the next dispatch.
+
+| Configuration | Runs | Mean wall s | Mean gap s | Mean peak increase GiB | Crystals per wall second |
+|---|---:|---:|---:|---:|---:|
+| Independent conversion, synchronous | 2 | 109.72 | 19.134 | 2.355 | 0.456 |
+| Cached conversion, synchronous | 1 | 106.41 | 15.354 | 2.339 | 0.470 |
+| Cached conversion, one speculative slot | 2 | 89.74 | 0.001 | 2.343 | 0.557 |
+
+All 250 output rows across five runs were present and finite, with zero reported
+OOMs. The background starts took 16.45 and 15.61 seconds during the first
+wave. Neither delayed the next dispatch. The two paired runs each had 27
+common converged structures, with energy MAEs of 0.0813 and 0.0566 meV/atom
+on those subsets. One convergence label changed per pair. A large divergence
+at input index 12 also occurred between baseline repeats. The paired all-row
+MAEs were 1.08e6 and 2.07e11 meV/atom. These runs check scheduling and small
+workload timings only. They do not establish numerical equivalence or speedup
+for a dedicated card with ten active workers and a 512-atom target.
 
 ## H100 benchmark on 2026-12-13
 

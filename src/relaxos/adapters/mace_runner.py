@@ -7,6 +7,7 @@ import time
 from ..adaptive import GraphCost, _item_bound
 from ..client import LeaseClient
 from .chgnet_runner import CHGNetRunner
+from .mace_cache import load_mace
 
 
 class MACELease(LeaseClient):
@@ -75,24 +76,20 @@ class MACELease(LeaseClient):
                 super().close()
 
 
-def _make_model(client, cost, batched=False):
+def _make_model(client, cost, batched=False, *, cache_dir=None, rank=0, stats=None):
     # Importing NVALCHEMI can initialize Warp. Only run this in a GPU worker.
     import torch
     from nvalchemi.data import AtomicData, Batch
     from nvalchemi.dynamics.filters.frechet import decode, pullback
     from nvalchemi.models.base import BaseModelMixin, ModelConfig
-    from nvalchemi.models.mace import MACEWrapper, _mace_uses_cueq
     from nvalchemi.neighbors import compute_neighbors
     from .mace_batch import decode_batch
 
     class MACEFrechet(torch.nn.Module, BaseModelMixin):
         def __init__(self):
             super().__init__()
-            self.inner = MACEWrapper.from_checkpoint(
-                os.environ['MACE_CHECKPOINT'], device=torch.device('cuda:0'),
-                dtype=torch.float32, enable_cueq=True, compile_model=False).eval()
-            if not _mace_uses_cueq(self.inner.model):
-                raise RuntimeError('cuEquivariance conversion was not activated')
+            self.inner = load_mace(os.environ['MACE_CHECKPOINT'], directory=cache_dir,
+                                   rank=rank, stats=stats)
             self.inner.model_config.active_outputs = {'energy', 'forces', 'stress'}
             self.model_config = ModelConfig(
                 outputs=frozenset({'energy', 'forces'}), active_outputs={'energy', 'forces'},
@@ -167,10 +164,20 @@ class MACERunner(CHGNetRunner):
         self.cost = GraphCost(calibration['coefficients_GiB'],
                               calibration['train_max_positive_residual_GiB'])
         try:
-            self.model = _make_model(self.client, self.cost, context.get('batched_frechet', False))
+            start = time.perf_counter()
+            self.model_stats = {}
+            self.model = _make_model(
+                self.client, self.cost, context.get('batched_frechet', False),
+                cache_dir=context.get('model_cache_dir'), rank=self.client.rank,
+                stats=self.model_stats)
+            self.model_stats['model_init_seconds'] = time.perf_counter() - start
+            self.client.stats.update(self.model_stats)
         except BaseException:
             self.client.close()
             raise
+
+    def memory(self):
+        return {**super().memory(), **self.model_stats}
 
     def run(self, items, config):
         # Cover any allowed subset of this cohort at the initial geometries.

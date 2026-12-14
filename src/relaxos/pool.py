@@ -229,6 +229,9 @@ class AdaptivePool:
     tune_refill = True
     waves = 2
 
+    def _wait_in_wave(self, busy, pending, snapshot, pressure):
+        return wait([w['pipe'] for w, _, _ in busy.values()], timeout=.2)
+
     def _epoch(self, pending, active, atom_target, output):
         snapshot = self.resource.snapshot()
         workers = self.workers[:active]
@@ -264,7 +267,7 @@ class AdaptivePool:
                 self.emit('dispatch', rank=w['rank'], count=len(plan['items']), **config)
             if not busy:
                 break
-            ready = wait([w['pipe'] for w, _, _ in busy.values()], timeout=.2)
+            ready = self._wait_in_wave(busy, pending, snapshot, pressure)
             for rank, (w, plan, started) in list(busy.items()):
                 if w['pipe'] in ready:
                     message = self._receive(w)
@@ -284,6 +287,18 @@ class AdaptivePool:
                 break
         return done_work/max(time.monotonic()-begun, 1e-9), issued, pressure
 
+    @staticmethod
+    def _join(worker):
+        p = worker['process']
+        p.join(3)
+        if p.is_alive():
+            p.terminate()
+            p.join(3)
+        if p.is_alive():
+            p.kill()
+            p.join()
+        worker['pipe'].close()
+
     def _close(self):
         for w in self.workers:
             try:
@@ -291,15 +306,7 @@ class AdaptivePool:
             except (OSError, EOFError):
                 pass
         for w in self.workers:
-            p = w['process']
-            p.join(3)
-            if p.is_alive():
-                p.terminate()
-                p.join(3)
-            if p.is_alive():
-                p.kill()
-                p.join()
-            w['pipe'].close()
+            self._join(w)
 
     def run(self, items):
         if self.workers or self.completed:
@@ -329,7 +336,7 @@ class AdaptivePool:
                 raise
             finally:
                 self._close()
-                summary.update(completed=len(self.completed), workers_started=len(self.workers),
+                summary.update(completed=len(self.completed), workers_started=len(self.processes),
                                seconds=time.monotonic()-began, memory_safety_factor=self.model.factor)
                 (self.root/'pool_summary.json').write_text(json.dumps(summary, indent=2))
         return summary

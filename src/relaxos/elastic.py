@@ -5,6 +5,7 @@ from statistics import median
 
 from .adaptive import plan_cohort, forecast_cohort_peak
 from .pool import AdaptivePool
+from .standby import Standby
 
 
 class ElasticPolicy:
@@ -83,13 +84,32 @@ class ElasticPool(AdaptivePool):
     waves = 1
     tune_refill = False
 
-    def __init__(self, *args, initial_workers=10, initial_atoms=512, **kwargs):
+    def __init__(self, *args, initial_workers=10, initial_atoms=512, max_standby=0, **kwargs):
         super().__init__(*args, **kwargs)
+        if type(max_standby) is not int or max_standby < 0:
+            raise ValueError('Expected a nonnegative standby limit')
+        self.standby = Standby(self, max_standby) if max_standby else None
         self.policy = ElasticPolicy(initial_workers, initial_atoms, self.ceiling)
         self.cohort_batches, self.lookahead, self.bound_items = 12, 512, True
         self.rates = []
         self.work = 0
         self.reservation = 0.0
+
+    def _wait_in_wave(self, busy, pending, snapshot, pressure):
+        if self.standby is None:
+            return super()._wait_in_wave(busy, pending, snapshot, pressure)
+        return self.standby.poll(busy, pending, snapshot, pressure)
+
+    def _epoch(self, pending, active, atom_target, output):
+        if self.standby is None:
+            return super()._epoch(pending, active, atom_target, output)
+        self.standby.begin()
+        try:
+            result = super()._epoch(pending, active, atom_target, output)
+            self.standby.drain()
+            return result
+        finally:
+            self.standby.cancel()
 
     def _save_result(self, worker, message, plan, output):
         pressure = super()._save_result(worker, message, plan, output)
@@ -155,15 +175,21 @@ class ElasticPool(AdaptivePool):
                   observed_peak_gib=first['memory']['peak_gib'], per_worker_gib=per_worker)
         self._grow(p.active, per_worker, plan['items'], config)
         p.active = len(self.workers)
+        if self.standby:
+            self.standby.probe, self.standby.config = plan['items'], config
+            warm_peak = max(first['memory']['peak_gib'], config['predicted_gib'])
         last_throttles = 0
         while pending:
+            if self.standby:
+                self.standby.cost = max(per_worker, self.startup_gib + .5 +
+                                        1.25 * warm_peak * self.model.factor)
             self.rates.clear()
             self.work = 0
             old_active, old_atoms = p.active, p.atoms
             n = len(pending)
-            start = time.monotonic()
+            start = time.perf_counter()
             _, jobs, pressure = self._epoch(pending, p.active, p.atoms, output)
-            elapsed = time.monotonic()-start
+            elapsed = max(1e-9, time.perf_counter()-start)
             if not jobs:
                 if p.active <= 1:
                     raise RuntimeError('Next structure exceeds single-worker budget')
@@ -190,18 +216,40 @@ class ElasticPool(AdaptivePool):
                                                 next_atoms, p.active+1, self.model,
                                                 lookahead=self.lookahead)
             per_worker = self.startup_gib + max(forecast, 1.25 * self.reservation) + .5
-            fits = (snap['free_budget_gib'] >= per_worker and
-                    high + per_worker <= .85 * snap['total_gib'])
+            increment = per_worker
+            worker_trial = p.axis == 'workers' and p.active < p.ceiling
+            if self.standby and worker_trial and p.active < len(self.workers):
+                # Both the context and the actual current reservation are
+                # already included in this board snapshot, even after a trim.
+                hot = self.workers[p.active]
+                resident = snap['residents'].get(hot['process'].pid, hot['memory']['reserved_gib'])
+                increment = max(0., per_worker - self.startup_gib - resident)
+            fits = (snap['free_budget_gib'] >= increment and
+                    high + increment <= .85 * snap['total_gib'])
+            if self.standby and worker_trial and p.active == len(self.workers):
+                # Never turn a denied speculation into a blocking cold start.
+                fits = False
             tail = len(pending) <= max(p.active * 8, (n - len(pending)) * .65)
             # A slow tail can erase gains suggested by typical worker speeds.
             # Bound that estimate using actual wall time across this wave.
             rate = min(median(self.rates) * jobs, self.work / elapsed)
             p.observe(rate, high / snap['total_gib'], fits, tail=tail, pressure=pressure)
+            if self.standby:
+                if p.active > old_active:
+                    promoted = self.workers[p.active-1]
+                    self.emit('standby_promoted', rank=promoted['rank'],
+                              pid=promoted['process'].pid, increment_gib=increment)
+                    promoted['standby'] = False
+                # Only discard unused speculative slots. Production workers
+                # remain available for pressure recovery with their old PIDs.
+                if pressure or high >= .85 * snap['total_gib'] or tail or p.reason == 'rollback':
+                    while len(self.workers) > p.active and self.workers[-1].get('standby'):
+                        self.standby.retire(p.reason)
             self.emit('epoch_done', active=old_active, next_active=p.active, rate=rate,
                       atom_target=old_atoms, next_atoms=p.atoms, reason=p.reason,
                       seconds=elapsed, completed=n-len(pending), remaining=len(pending),
                       pressure=pressure, memory=snap, worker_budget_gib=per_worker)
-            if p.active > len(self.workers) and pending:
+            if not self.standby and p.active > len(self.workers) and pending:
                 self._grow(p.active, per_worker, plan['items'], config)
                 if len(self.workers) < p.active:
                     p.active = len(self.workers)

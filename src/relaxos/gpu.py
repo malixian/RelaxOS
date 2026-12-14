@@ -47,6 +47,21 @@ class GPUResource:
     def snapshot(self):
         return self.manager.quiescent_snapshot()
 
+    def try_reserve_startup(self, rank, gib):
+        """Reserve the full context, model and warmup envelope before spawn."""
+        return self.manager.try_reserve_startup(rank, gib)
+
+    def finish_startup(self, rank):
+        """Release after the warmup idles, or after a failed worker exits."""
+        self.manager.finish_startup(rank)
+
+    def wait_for_exit(self, rank, timeout):
+        """Wait after join until the lease endpoint has released the slot."""
+        with self.manager.condition:
+            if not self.manager.condition.wait_for(
+                    lambda: rank not in self.manager.registered.values(), timeout=timeout):
+                raise TimeoutError(f'GPU worker {rank} did not unregister')
+
     def environment(self, rank):
         return dict(CUDA_VISIBLE_DEVICES=self.uuid, MATRIS_BENCHMARK_DIR=str(self.root),
                     MATRIS_RANK=str(rank), MATRIS_WORLD_SIZE=str(self.ceiling),

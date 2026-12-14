@@ -15,8 +15,8 @@ The current implementation provides:
 - Pressure-triggered cache reclamation at completed model boundaries.
 - Targeted credit yield rather than interrupting every worker.
 - An optional CHGNet/Frechet adapter for the tested NVALCHEMI fork.
-- An opt-in [elastic MACE pool](docs/elastic-mace.md) with GPU pressure
-  feedback, hot standbys, and per-call graph and model admission.
+- An [elastic MACE pool](docs/elastic-mace.md) that converts cuEq weights once
+  per run and prewarms spare workers during relaxation when GPU headroom permits.
 
 ## System architecture
 

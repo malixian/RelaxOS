@@ -1,15 +1,35 @@
 """Run elastic MACE-MP-0 medium (cuEquivariance, FP32) on one GPU."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import shutil
+import tempfile
 
 from .adaptive import GraphCost
 from .elastic import ElasticPool
 from .gpu import GPUResource
 from .pool import cpu_capacity
+
+
+@contextmanager
+def model_cache(enabled):
+    """One private cache per pool, cleaned up after all GPU children exit."""
+    if not enabled:
+        yield None
+        return
+    shared = Path('/dev/shm')
+    try:
+        directory = (shared if shared.is_dir() and os.access(shared, os.W_OK)
+                     and shutil.disk_usage(shared).free >= 64 * 2**20 else None)
+        cache = tempfile.TemporaryDirectory(prefix='relaxos_mace_', dir=directory)
+    except OSError:
+        cache = tempfile.TemporaryDirectory(prefix='relaxos_mace_')
+    with cache as path:
+        yield path
 
 
 def graph_metadata(entry):
@@ -45,10 +65,16 @@ def main():
     parser.add_argument('--initial-workers', type=int, default=10)
     parser.add_argument('--initial-atoms', type=int, default=512)
     parser.add_argument('--ceiling', type=int, default=16)
+    parser.add_argument('--max-standby', type=int, default=2,
+                        help='Maximum speculative workers within --ceiling (0 for synchronous growth)')
+    parser.add_argument('--no-model-cache', action='store_true',
+                        help='Convert the checkpoint independently in every GPU process')
     parser.add_argument('--batched-frechet', action='store_true')
     args = parser.parse_args()
     if min(args.initial_workers, args.initial_atoms, args.ceiling) < 1:
         parser.error('Worker and atom limits must be positive')
+    if args.max_standby < 0:
+        parser.error('Expected a nonnegative standby limit')
     if not args.checkpoint.is_file():
         parser.error('Supply a local MACE-MP-0 medium checkpoint')
     if args.output.exists() and any(args.output.iterdir()):
@@ -62,12 +88,15 @@ def main():
     ceiling = min(args.ceiling, cpu_capacity())
     resource = GPUResource(args.output, gpu=args.gpu, model=cost, ceiling=ceiling, elastic=True)
     try:
-        pool = ElasticPool('relaxos.adapters.mace_runner:MACERunner', resource, args.output,
-                           context=dict(batched_frechet=args.batched_frechet),
-                           ceiling=ceiling, model=cost, start_method='forkserver',
-                           preload=('torch', 'numpy', 'ase.io'),
-                           initial_workers=args.initial_workers, initial_atoms=args.initial_atoms)
-        print(json.dumps(pool.run(items), indent=2))
+        with model_cache(not args.no_model_cache and ceiling > 1) as cache_dir:
+            pool = ElasticPool('relaxos.adapters.mace_runner:MACERunner', resource, args.output,
+                               context=dict(batched_frechet=args.batched_frechet,
+                                            model_cache_dir=cache_dir),
+                               ceiling=ceiling, model=cost, start_method='forkserver',
+                               preload=('torch', 'numpy', 'ase.io'),
+                               initial_workers=args.initial_workers, initial_atoms=args.initial_atoms,
+                               max_standby=args.max_standby)
+            print(json.dumps(pool.run(items), indent=2))
     finally:
         resource.close()
 

@@ -46,20 +46,42 @@ class LeaseBudget:
     def __init__(self,limit,guard,external):
         self.limit=limit;self.guard=guard;self.external=external
         self.residents={};self.allocated={};self.credits={}
+        # One background start at a time. The envelope includes CUDA context
+        # and warmup costs, even before the new process has a PID.
+        self.startup_gib = 0.0
+        self.startup_pid = None
     def report(self,pid,reserved,allocated):
         if not (math.isfinite(reserved) and math.isfinite(allocated) and 0<=allocated<=reserved):
             raise ValueError('Invalid allocator counters')
         self.residents[pid]=reserved;self.allocated[pid]=allocated
     @property
     def committed(self):
-        return self.external+sum(max(r,self.credits.get(pid,0)) for pid,r in self.residents.items())
+        total = self.external + self.startup_gib
+        for pid, resident in self.residents.items():
+            charge = max(resident, self.credits.get(pid, 0))
+            if pid == self.startup_pid:
+                charge = max(0, charge - self.startup_gib)
+            total += charge
+        return total
+    def finish_startup(self):
+        # Preserve the unreported part of the envelope until the next idle
+        # calibration. No board-wide recalibration is safe during production.
+        if self.startup_pid in self.residents:
+            self.external += max(0, self.startup_gib - self.residents[self.startup_pid])
+        self.startup_gib = 0.0
+        self.startup_pid = None
     def drop_lease(self,pid,reserved,allocated):
         self.report(pid,reserved,allocated);self.credits.pop(pid,None)
-    def can_fit(self,pid,peak,actual_used=None):
+    def projected(self, pid, peak, actual_used):
         reserved=self.residents[pid]
-        delta=max(peak,reserved)-reserved
-        charge=max(self.committed,actual_used if actual_used is not None else 0)
-        return charge+delta+self.guard<=self.limit
+        covered = max(reserved, self.startup_gib) if pid == self.startup_pid else reserved
+        expected = self.committed + max(0, peak - covered)
+        # A promise covers future bytes in the ledger only. NVML measures
+        # current physical usage, so growth above the resident is still real.
+        actual = (actual_used or 0) + max(0, peak - reserved)
+        return max(expected, actual)
+    def can_fit(self,pid,peak,actual_used=None):
+        return self.projected(pid, peak, actual_used) + self.guard <= self.limit
     def try_lease(self,pid,peak,reserved,allocated,actual_used=None):
         if not math.isfinite(peak) or peak<0:raise ValueError('Invalid predicted peak')
         self.drop_lease(pid,reserved,allocated)
