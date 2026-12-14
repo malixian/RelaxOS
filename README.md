@@ -18,6 +18,24 @@ The current implementation provides:
 - An opt-in [elastic MACE pool](docs/elastic-mace.md) with GPU pressure
   feedback, hot standbys, and per-call graph and model admission.
 
+## System architecture
+
+![RelaxOS scheduler dispatching CIFs to GPU workers that share a memory budget managed by one lease server](docs/images/architecture.svg)
+
+The [adaptive CHGNet pool](docs/adaptive-pool.md) and the
+[elastic MACE pool](docs/elastic-mace.md) use the same two control loops.
+
+- **Between rounds**, the scheduler uses graph features, measured throughput
+  and available GPU memory to choose the active worker count and each worker's
+  atom budget (`max_atoms`).
+- **During relaxation**, each worker reuses a valid memory lease or requests
+  one from the GPU's `LeaseServer`. The server samples GPU memory every 100 ms
+  through NVML. Under pressure, workers can yield their leases or release
+  unused cache between model calls.
+
+As workers finish groups of crystals, the scheduler checks the result IDs
+against the assigned inputs and appends the rows to `results.jsonl`.
+
 ## Installation
 
 Use Python 3.10+; GPU execution requires Linux, an NVIDIA GPU and a compatible
