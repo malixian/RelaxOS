@@ -6,6 +6,16 @@ from relaxos.adaptive import GraphCost, RefillPolicy, PoolPolicy, plan_cohort, b
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_stale_wave_observations_do_not_compound(self):
+        model = GraphCost()
+        for _ in range(10):
+            model.observe(4, 5, dispatch_factor=1)
+        self.assertEqual(model.factor, 1.25)
+        model.observe(5, 6, dispatch_factor=1.25)
+        self.assertEqual(model.factor, 1.5)
+        model.observe(4, 5, dispatch_factor=1)
+        self.assertEqual(model.factor, 1.5)
+
     def test_staffing_forecast_uses_finite_planned_cohorts(self):
         model=GraphCost((0,0,1,1),0)
         items=[self.item('a',1,1000,3000),self.item('b',100,0,0),

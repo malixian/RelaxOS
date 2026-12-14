@@ -1,6 +1,41 @@
 """Single-counted commitments and rare cache-reclaim selection (GiB units)."""
 import math
 
+
+class PressureGate:
+    """Soft concurrency cap on top of the hard byte budget, sampled at 10 Hz."""
+
+    def __init__(self):
+        self.level = 0
+        self.cap = None
+        self.cool_samples = 0
+        self.participants = 0
+
+    def update(self, used, total, participants):
+        fraction = used / total
+        level = 2 if fraction >= .93 else 1 if fraction >= .88 else 0
+        if level > self.level:
+            # Anchor the episode once. Repeated samples of the same pressure
+            # must not keep reducing the cap as workers return their credits.
+            if not self.level:
+                self.participants = max(1, participants)
+            self.level = level
+            self.cool_samples = 0
+        elif self.level and fraction < (.86 if self.level == 2 else .80):
+            self.cool_samples += 1
+            if self.cool_samples < 5:
+                return
+            self.level = 0 if fraction < .80 else 1
+            self.cool_samples = 0
+        else:
+            self.cool_samples = 0
+            return
+        if self.level:
+            self.cap = max(1, int(self.participants * (.50 if self.level == 2 else .75)))
+        else:
+            self.cap = None
+
+
 def choose_yield(credits,residents,flags,waiters,busy):
     if any(flag==2 for flag in flags.values()):return None
     candidates=[(credit-residents[pid],not busy.get(pid,False),pid) for pid,credit in credits.items()

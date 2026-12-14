@@ -3,10 +3,10 @@ import json,math,mmap,threading,time,traceback
 from collections import OrderedDict
 from multiprocessing.connection import Listener
 from pathlib import Path
-from .budget import LeaseBudget,ReclaimPolicy,choose_yield
+from .budget import LeaseBudget,PressureGate,ReclaimPolicy,choose_yield
 
 class LeaseServer:
-    def __init__(self,socket,key,root,workers=14,limit=68,guard=1.5,gpu_index=0,memory_provider=None,dynamic=False):
+    def __init__(self,socket,key,root,workers=14,limit=68,guard=1.5,gpu_index=0,memory_provider=None,dynamic=False,elastic=False):
         if memory_provider is None:
             import pynvml
             pynvml.nvmlInit();self.nvml=pynvml;self.device=pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
@@ -23,6 +23,10 @@ class LeaseServer:
             lease_requests=0,blocked_requests=0,wait_worker_seconds=0,forced_yields=0,
             peak_model_calls_sampled=0,nvml_samples=0,external_calibrated_GiB=0)
         self.memory=self.read_memory()
+        self.gate = PressureGate() if elastic else None
+        self.peak_used_gib = self.memory.used / 2**30
+        if self.gate:
+            self.counts.update(throttles=0, pressure_yields=0)
         self.prediction_factor=1.0
         if dynamic:self.ledger.external=self.memory.used/2**30+.25
         self.listener=Listener(str(socket),family='AF_UNIX',authkey=key)
@@ -38,12 +42,42 @@ class LeaseServer:
             with self.condition:
                 if self.closing:return
                 self.memory=memory;self.counts['nvml_samples']+=1
+                if self.gate:
+                    self.update_pressure()
                 busy=sum(self.control[self.workers:2*self.workers])
                 if self.dynamic:self.emit('memory_sample',used_GiB=memory.used/2**30,busy=busy,registered=len(self.registered))
                 self.counts['peak_model_calls_sampled']=max(self.counts['peak_model_calls_sampled'],busy)
                 self.signal_pressure()
                 if time.monotonic()-flushed>1:self.log.flush();flushed=time.monotonic()
                 self.condition.notify_all()
+    def update_pressure(self):
+        """Request safe returns of excess leases; never revoke running work."""
+        used = self.memory.used / 2**30
+        self.peak_used_gib = max(self.peak_used_gib, used)
+        if not self.registered:
+            return
+        prior = self.gate.level
+        credits = self.ledger.credits
+        demand = len(credits) + len(self.waiters)
+        self.gate.update(self.memory.used, self.memory.total, demand or len(self.registered))
+        cap = self.gate.cap
+        if prior != self.gate.level:
+            if self.gate.level > prior:
+                self.counts['throttles'] += 1
+            self.emit('pressure_level', level=self.gate.level, lease_cap=cap, used_GiB=used)
+        if cap is None or len(credits) <= cap:
+            return
+        # Workers already flagged for trim or yield will return their leases.
+        holders = [p for p in credits if self.control[self.registered[p]] == 0]
+        excess = len(holders) - cap
+        if excess > 0:
+            holders.sort(key=lambda p: (self.control[self.workers + self.registered[p]],
+                                        self.ledger.residents[p] - credits[p]))
+            for pid in holders[:excess]:
+                self.control[self.registered[pid]] = 2
+                self.counts['forced_yields'] += 1
+                self.counts['pressure_yields'] += 1
+
     def accept(self):
         while not self.closing:
             try:connection=self.listener.accept()
@@ -75,15 +109,23 @@ class LeaseServer:
                 if time.monotonic()>deadline:raise TimeoutError('Idle cache reclaim did not complete')
                 self.condition.wait(.1)
             self.calibrate('pool_idle')
-            return dict(used_gib=self.memory.used/2**30,total_gib=self.memory.total/2**30,
+            snapshot = dict(used_gib=self.memory.used/2**30,total_gib=self.memory.total/2**30,
                 committed_gib=self.ledger.committed,residents=dict(self.ledger.residents),
                 free_budget_gib=max(0,self.ledger.limit-self.ledger.guard-
                     max(self.ledger.committed,self.memory.used/2**30)))
+            if self.gate:
+                snapshot.update(peak_used_gib=max(self.peak_used_gib, snapshot['used_gib']),
+                                throttles=self.counts['throttles'], lease_cap=self.gate.cap,
+                                pressure_level=self.gate.level)
+                self.peak_used_gib = snapshot['used_gib']
+            return snapshot
     def signal_pressure(self):
         if not self.registered:return
         now=time.monotonic();used=self.memory.used/2**30
         oldest=max((now-v['begun'] for v in self.waiters.values()),default=0)
         physical=used+self.ledger.guard>self.ledger.limit
+        if self.gate and (self.memory.used >= .85 * self.memory.total or self.gate.level):
+            physical = True
         if oldest>.1:
             flags={p:self.control[r] for p,r in self.registered.items()}
             busy={p:bool(self.control[self.workers+r]) for p,r in self.registered.items()}
@@ -99,11 +141,18 @@ class LeaseServer:
             (p in self.warmed and not self.warm_calibration_done)}
         policy=self.policy if self.warm_calibration_done else self.startup_policy
         pid=policy.choose(residents,self.peaks,True,now,pending)
+        # At the hard guard even a zero-growth lease can stall. Several small
+        # caches can add up to enough memory to unblock the next evaluation.
+        if pid is None and self.gate and self.gate.level == 2 and self.waiters:
+            policy = self.startup_policy
+            pid = policy.choose(residents, self.peaks, True, now, pending)
         if pid is not None:
             self.control[self.registered[pid]]=1;policy.mark(pid,now);self.last_trim=now
             self.emit('request_trim',pid=pid,used_GiB=used)
     def eligible(self,pid):
         if not self.waiters:return False
+        if self.gate and self.gate.cap is not None and len(self.ledger.credits) >= self.gate.cap:
+            return False
         first=next(iter(self.waiters));now=time.monotonic()
         if first!=pid and now-self.waiters[first]['begun']>2:return False
         used=self.memory.used/2**30
@@ -132,7 +181,9 @@ class LeaseServer:
             self.condition.notify_all();return dict(action='ready')
         if op=='warm_done':
             self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.warmed.add(pid)
-            if self.dynamic:return dict(action='ready')
+            if self.dynamic:
+                self.condition.notify_all()
+                return dict(action='ready')
             deadline=time.monotonic()+300
             while True:
                 if self.closing:raise RuntimeError('Manager shutting down')
@@ -159,6 +210,8 @@ class LeaseServer:
         self.ledger.drop_lease(pid,q['reserved'],q['allocated']);self.peaks[pid]=q['peak']
         if self.control[rank]==2:self.control[rank]=0
         begun=time.monotonic();blocked=False
+        if self.waiters:
+            self.condition.notify_all()
         self.waiters[pid]=dict(peak=q['peak'],begun=begun)
         while True:
             if self.closing:raise RuntimeError('Manager shutting down')
@@ -213,5 +266,7 @@ class LeaseServer:
                 warm_barrier_min_reclaim_GiB=.05,warm_barrier_trim_cooldown_seconds=1,
                 accounting='max(actual usage, calibrated overhead + resident/lease commitments) + new growth + guard',
                 peak_active_definition='leased workers, not necessarily simultaneous physical model calls',denials_definition='blocked lease requests, not client retry polls')
+            if self.gate:
+                self.counts['policy']['critical_fallback_min_reclaim_GiB'] = self.startup_policy.min_reclaim
             (self.root/'manager_summary.json').write_text(json.dumps(self.counts,indent=2))
             self.log.close();self.control.close();self.control_file.close()

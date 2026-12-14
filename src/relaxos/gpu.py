@@ -11,7 +11,7 @@ from .server import LeaseServer
 
 
 class GPUResource:
-    def __init__(self, root, gpu=0, model=None, ceiling=None):
+    def __init__(self, root, gpu=0, model=None, ceiling=None, elastic=False):
         import pynvml
 
         model = model or GraphCost()
@@ -32,7 +32,8 @@ class GPUResource:
             self.ipc = tempfile.TemporaryDirectory(prefix='relaxos_')
             self.socket = str(Path(self.ipc.name)/'lease.sock')
             self.manager = LeaseServer(self.socket, self.key, self.root, workers=self.ceiling,
-                limit=total*.95, guard=max(1, total*.02), gpu_index=gpu, dynamic=True)
+                limit=total*.95, guard=max(1, total*.02), gpu_index=gpu, dynamic=True,
+                elastic=elastic)
             uuid = pynvml.nvmlDeviceGetUUID(device)
             self.uuid = uuid.decode() if isinstance(uuid, bytes) else uuid
             estimator = dict(graph_model=dict(coefficients_GiB=list(model.coefficients),

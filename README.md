@@ -15,6 +15,8 @@ The current implementation provides:
 - Pressure-triggered cache reclamation at completed model boundaries.
 - Targeted credit yield rather than interrupting every worker.
 - An optional CHGNet/Frechet adapter for the tested NVALCHEMI fork.
+- An opt-in [elastic MACE pool](docs/elastic-mace.md) with GPU pressure
+  feedback, hot standbys, and per-call graph and model admission.
 
 ## Installation
 
@@ -98,7 +100,7 @@ requirements, and a predicted budget is not an allocator-enforced limit.
 
 A worker can reuse a lease while its next graph and reservation fit the lease,
 its lifetime has not expired, and no pressure flag is pending. Cache reclamation
-and credit changes happen at completed model boundaries. The current adapter
+and credit changes happen at completed model boundaries. The CHGNet adapter
 relies on native CHGNet's CPU e/f/s outputs; it must not be reused unchanged for
 a backend that returns asynchronous CUDA outputs.
 

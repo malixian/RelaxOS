@@ -1,5 +1,35 @@
 import unittest
-from relaxos.budget import LeaseBudget, ReclaimPolicy,choose_yield
+from relaxos.budget import LeaseBudget, PressureGate, ReclaimPolicy,choose_yield
+
+
+class PressureGateTests(unittest.TestCase):
+    def test_pressure_limits_live_work_then_recovers_only_after_sustained_headroom(self):
+        gate = PressureGate()
+        gate.update(60, 80, 12)
+        self.assertIsNone(gate.cap)
+        gate.update(71, 80, 12)
+        self.assertEqual(gate.cap, 9)
+        # A persistent signal should not compound reductions as leases drain.
+        for _ in range(10):
+            gate.update(72, 80, 9)
+        self.assertEqual(gate.cap, 9)
+        gate.update(75, 80, 12)
+        self.assertEqual(gate.cap, 6)
+        for _ in range(4):
+            gate.update(60, 80, 12)
+        self.assertEqual(gate.cap, 6)
+        gate.update(74, 80, 12)
+        for _ in range(5):
+            gate.update(60, 80, 12)
+        self.assertIsNone(gate.cap)
+        self.assertEqual(gate.level, 0)
+
+    def test_single_worker_still_has_a_slot_but_cannot_bypass_hard_budget(self):
+        gate = PressureGate()
+        gate.update(76, 80, 1)
+        self.assertEqual(gate.cap, 1)
+        ledger = LeaseBudget(76, 1, 0)
+        self.assertFalse(ledger.try_lease(1, 3, 1, .5, actual_used=76))
 
 class BudgetTests(unittest.TestCase):
     def test_growth_covered_by_lease_is_not_charged_twice(self):

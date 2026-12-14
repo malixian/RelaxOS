@@ -106,6 +106,14 @@ class AdaptivePool:
 
     def _start(self):
         before = self.resource.snapshot()
+        worker = self._launch()
+        self._await_ready(worker)
+        after = self.resource.snapshot()
+        self.startup_gib = max(self.startup_gib,
+            after['used_gib']-before['used_gib'], worker['memory']['peak_gib'])
+        self.emit('ready', rank=worker['rank'], pid=worker['process'].pid, startup_gib=self.startup_gib)
+
+    def _launch(self):
         rank = len(self.workers)
         parent, child = self.ctx.Pipe()
         process = self.ctx.Process(target=_worker_main,
@@ -121,16 +129,16 @@ class AdaptivePool:
             raise
         finally:
             child.close()
+        return worker
+
+    def _await_ready(self, worker):
+        parent = worker['pipe']
         if not parent.poll(self.timeout):
             raise TimeoutError('Worker initialization timed out')
         message = self._receive(worker)
         if message['event'] != 'ready':
             raise RuntimeError('Invalid worker initialization response')
-        after = self.resource.snapshot()
         worker['supports_profile']=message.get('supports_profile',False)
-        self.startup_gib = max(self.startup_gib,
-            after['used_gib']-before['used_gib'], worker['memory']['peak_gib'])
-        self.emit('ready', rank=rank, pid=process.pid, startup_gib=self.startup_gib)
 
     def _profile(self,worker,items,config):
         worker['pipe'].send(dict(operation='profile',items=items,config=config))
@@ -208,14 +216,18 @@ class AdaptivePool:
         self.completed.update(actual)
         metrics = message['result'].get('metrics', {})
         pressure = bool(metrics.get('pressure', False))
-        worker['refill'].update(metrics.get('refill_fraction', 0), metrics.get('occupancy', 1), pressure)
+        if self.tune_refill:
+            worker['refill'].update(metrics.get('refill_fraction', 0), metrics.get('occupancy', 1), pressure)
         peak = metrics.get('peak_allocated_gib')
         if peak:
-            self.model.observe(plan['predicted_gib'], peak)
+            self.model.observe(plan['predicted_gib'], peak, dispatch_factor=plan['dispatch_factor'])
         self.emit('cohort_done', rank=worker['rank'], count=len(rows), seconds=message['seconds'],
                   max_atoms=plan['max_atoms'], refill=plan['refill'], budget_gib=plan['budget_gib'],
                   next_refill=worker['refill'].frequency, metrics=metrics, completed=len(self.completed))
         return pressure
+
+    tune_refill = True
+    waves = 2
 
     def _epoch(self, pending, active, atom_target, output):
         snapshot = self.resource.snapshot()
@@ -224,7 +236,7 @@ class AdaptivePool:
                    + snapshot['free_budget_gib']/active for w in workers}
         busy, issued, done_work, pressure = {}, 0, 0, False
         begun = time.monotonic()
-        max_jobs = 2 * active
+        max_jobs = self.waves * active
         while pending or busy:
             idle = [w for w in workers if w['rank'] not in busy]
             for index, w in enumerate(idle):
@@ -244,6 +256,7 @@ class AdaptivePool:
                     continue
                 plan['refill'] = w['refill'].frequency
                 config = {k: v for k, v in plan.items() if k != 'items'}
+                plan['dispatch_factor'] = self.model.factor
                 w['pipe'].send(dict(items=plan['items'], config=config))
                 del pending[:len(plan['items'])]
                 busy[w['rank']] = (w, plan, time.monotonic())
@@ -302,44 +315,12 @@ class AdaptivePool:
         if (self.root/'results.jsonl').exists():
             raise FileExistsError('Use a fresh output directory')
         summary = dict(status='failed', total=len(pending), completed=0)
-        policy = PoolPolicy(min(self.ceiling, len(pending)))
-        atom_target = pending[0]['natoms']
         began = time.monotonic()
         with (self.root/'pool_events.jsonl').open('x') as self.events, \
                 (self.root/'results.jsonl').open('x') as output:
             try:
                 self._start()
-                # Bootstrap from graph cost within a conservative fraction of
-                # available memory, rather than inheriting the first CIF's size.
-                snapshot = self.resource.snapshot()
-                bootstrap = plan_cohort(pending, max(.01, snapshot['free_budget_gib']*.1), self.model)
-                if bootstrap is not None:
-                    atom_target = bootstrap['max_atoms']
-                profiled_target=self._bootstrap(pending,bootstrap,policy)
-                if profiled_target is not None:atom_target=profiled_target
-                while pending:
-                    rate, jobs, pressure = self._epoch(pending, policy.active, atom_target, output)
-                    if hasattr(self.resource, 'update_prediction'):
-                        self.resource.update_prediction(self.model.factor)
-                    if not jobs:
-                        if policy.active > 1:
-                            policy.active -= 1
-                            policy.growing = False
-                            self.emit('reduce_for_memory', active=policy.active)
-                            continue
-                        raise RuntimeError('Next structure does not fit the predicted single-worker budget')
-                    snapshot = self.resource.snapshot()
-                    enough = snapshot['free_budget_gib'] >= self.startup_gib*1.25+.25
-                    # Avoid loading a model just for the last few cohorts.
-                    tail = len(pending) <= 8 * policy.active
-                    old_active = policy.active
-                    target = policy.observe(rate, enough, tail, pressure=pressure)
-                    self.emit('epoch_done', active=old_active, next_active=target, rate=rate,
-                              remaining=len(pending), pressure=pressure, memory=snapshot)
-                    if target > len(self.workers) and pending:
-                        self._start()
-                    if not policy.growing:
-                        atom_target = max(1, int(atom_target*(.8 if pressure else 1.25)))
+                self._schedule(pending, output)
                 if len(self.completed) != len(ids):
                     raise RuntimeError('Final result coverage mismatch')
                 summary['status'] = 'complete'
@@ -352,3 +333,38 @@ class AdaptivePool:
                                seconds=time.monotonic()-began, memory_safety_factor=self.model.factor)
                 (self.root/'pool_summary.json').write_text(json.dumps(summary, indent=2))
         return summary
+
+    def _schedule(self, pending, output):
+        policy = PoolPolicy(min(self.ceiling, len(pending)))
+        atom_target = pending[0]['natoms']
+        # Bootstrap from graph cost within a conservative fraction of
+        # available memory, rather than inheriting the first CIF's size.
+        snapshot = self.resource.snapshot()
+        bootstrap = plan_cohort(pending, max(.01, snapshot['free_budget_gib']*.1), self.model)
+        if bootstrap is not None:
+            atom_target = bootstrap['max_atoms']
+        profiled_target=self._bootstrap(pending,bootstrap,policy)
+        if profiled_target is not None:atom_target=profiled_target
+        while pending:
+            rate, jobs, pressure = self._epoch(pending, policy.active, atom_target, output)
+            if hasattr(self.resource, 'update_prediction'):
+                self.resource.update_prediction(self.model.factor)
+            if not jobs:
+                if policy.active > 1:
+                    policy.active -= 1
+                    policy.growing = False
+                    self.emit('reduce_for_memory', active=policy.active)
+                    continue
+                raise RuntimeError('Next structure does not fit the predicted single-worker budget')
+            snapshot = self.resource.snapshot()
+            enough = snapshot['free_budget_gib'] >= self.startup_gib*1.25+.25
+            # Avoid loading a model just for the last few cohorts.
+            tail = len(pending) <= 8 * policy.active
+            old_active = policy.active
+            target = policy.observe(rate, enough, tail, pressure=pressure)
+            self.emit('epoch_done', active=old_active, next_active=target, rate=rate,
+                      remaining=len(pending), pressure=pressure, memory=snapshot)
+            if target > len(self.workers) and pending:
+                self._start()
+            if not policy.growing:
+                atom_target = max(1, int(atom_target*(.8 if pressure else 1.25)))

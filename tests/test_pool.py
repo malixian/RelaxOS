@@ -28,7 +28,8 @@ class PoolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pool = AdaptivePool('pool_fixtures:Runner', Memory(), root,
-                                context=dict(trace=str(root/'trace'),idle_handshake=True), ceiling=2)
+                                context=dict(trace=str(root/'trace'), idle_handshake=True,
+                                             trace_lock=multiprocessing.get_context('spawn').Lock()), ceiling=2)
             summary = pool.run(self.items(40))
             rows = [json.loads(x) for x in (root/'results.jsonl').read_text().splitlines()]
             events = [json.loads(x) for x in (root/'trace').read_text().splitlines()]
@@ -99,7 +100,8 @@ class PoolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             pool=AdaptivePool('pool_fixtures:ProfileRunner',Memory(),root,
-                              context=dict(trace=str(root/'trace')),ceiling=3)
+                              context=dict(trace=str(root/'trace'),
+                                           trace_lock=multiprocessing.get_context('spawn').Lock()),ceiling=3)
             pool.run(self.items(180))
             events=[json.loads(x) for x in (root/'pool_events.jsonl').read_text().splitlines()]
             first=next(i for i,x in enumerate(events) if x['event']=='dispatch')

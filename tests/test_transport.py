@@ -8,6 +8,87 @@ from relaxos.server import LeaseServer
 
 @unittest.skipIf(sys.platform=='win32','AF_UNIX multiprocessing transport runs on the Linux worker host')
 class TransportTests(unittest.TestCase):
+    def test_critical_pressure_reclaims_sub_gib_cache_to_unblock_grant(self):
+        with tempfile.TemporaryDirectory(prefix='relaxos_critical_') as folder:
+            root = Path(folder)
+            used = [6]
+            def read():
+                return SimpleNamespace(used=int(used[0]*2**30), total=16*2**30)
+            key = b'critical'
+            manager = LeaseServer(root/'socket', key, root, workers=1, limit=15.2,
+                                  guard=.32, memory_provider=read, dynamic=True, elastic=True)
+            client = Client(str(root/'socket'), family='AF_UNIX', authkey=key)
+            def call(operation, reserved, **values):
+                client.send(dict(operation=operation, pid=100, rank=0, allocated=.3,
+                                 reserved=reserved, **values))
+                self.assertTrue(client.poll(3), 'Worker remained blocked under critical pressure')
+                return client.recv()['action']
+            try:
+                self.assertEqual(call('register', 1), 'ready')
+                used[0] = 15
+                with manager.condition:
+                    self.assertTrue(manager.condition.wait_for(lambda: manager.gate.level==2, 2))
+                self.assertEqual(call('lease', 1, peak=1), 'trim')
+                used[0] = 14.3
+                self.assertEqual(call('trimmed', .3, released_GiB=.7, trim_seconds=.01), 'ok')
+                self.assertEqual(call('lease', .3, peak=.6), 'grant')
+                self.assertEqual(manager.counts['trims'], 1)
+            finally:
+                client.close()
+                manager.finish()
+
+    def test_elastic_pressure_cooperatively_yields_and_recovers(self):
+        with tempfile.TemporaryDirectory(prefix='relaxos_gate_') as folder:
+            root = Path(folder)
+            key = b'elastic-test'
+            used = [6]
+            def read():
+                return SimpleNamespace(used=int(used[0]*2**30), total=16*2**30)
+            manager = LeaseServer(root/'socket', key, root, workers=8, limit=15.2,
+                                  guard=.32, memory_provider=read, dynamic=True, elastic=True)
+            clients = [Client(str(root/'socket'), family='AF_UNIX', authkey=key)
+                       for _ in range(4)]
+            def send(rank, op, **extra):
+                clients[rank].send(dict(operation=op, pid=100+rank, rank=rank,
+                                        reserved=1, allocated=.95, **extra))
+            def receive(rank, action):
+                self.assertTrue(clients[rank].poll(3), 'Lease response timed out')
+                self.assertEqual(clients[rank].recv()['action'], action)
+            try:
+                for rank in range(4):
+                    send(rank, 'register')
+                for rank in range(4):
+                    receive(rank, 'ready')
+                for rank in range(4):
+                    send(rank, 'lease', peak=1)
+                    receive(rank, 'grant')
+                used[0] = 14.25
+                with manager.condition:
+                    self.assertTrue(manager.condition.wait_for(
+                        lambda: 2 in manager.control[:4], timeout=3))
+                    flagged = list(manager.control[:4])
+                    self.assertEqual(flagged.count(2), 1)
+                    self.assertEqual(len(manager.ledger.credits), 4)
+                # The fast path must return credit at a safe boundary. No
+                # in-flight model's memory commitment is silently revoked.
+                rank = flagged.index(2)
+                send(rank, 'lease', peak=1)
+                self.assertFalse(clients[rank].poll(.15))
+                used[0] = 6
+                receive(rank, 'grant')
+                for rank in range(4):
+                    send(rank, 'idle')
+                    receive(rank, 'ready')
+                snapshot = manager.quiescent_snapshot()
+                self.assertEqual(snapshot['peak_used_gib'], 14.25)
+                self.assertEqual(snapshot['throttles'], 1)
+                self.assertIsNone(snapshot['lease_cap'])
+                self.assertEqual(manager.quiescent_snapshot()['peak_used_gib'], 6)
+            finally:
+                for client in clients:
+                    client.close()
+                manager.finish()
+
     def test_dynamic_registration_does_not_wait_for_unstarted_slots(self):
         with tempfile.TemporaryDirectory(prefix='relaxos_dynamic_') as folder:
             root=Path(folder);key=b'dynamic-test';socket=root/'socket'

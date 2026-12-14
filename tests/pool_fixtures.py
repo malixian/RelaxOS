@@ -1,4 +1,5 @@
 """CPU runners for testing the real spawn/pipe process lifecycle."""
+from contextlib import nullcontext
 import json
 import os
 import time
@@ -25,7 +26,8 @@ class Runner:
         self.event('init_end')
 
     def event(self, kind,**values):
-        with Path(self.context['trace']).open('a') as f:
+        # On Windows two workers appending close events can corrupt a JSON line.
+        with self.context.get('trace_lock', nullcontext()), Path(self.context['trace']).open('a') as f:
             f.write(json.dumps(dict(event=kind, pid=os.getpid(),**values)) + '\n')
 
     def memory(self):

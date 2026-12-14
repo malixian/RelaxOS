@@ -23,11 +23,14 @@ class GraphCost:
         return self.factor * (1.25 * (sum(a*b for a, b in zip(features, self.coefficients))
                                      + self.residual) + .25)
 
-    def observe(self, predicted, observed):
-        if not all(math.isfinite(x) and x > 0 for x in (predicted, observed)):
+    def observe(self, predicted, observed, *, dispatch_factor=None):
+        if dispatch_factor is None:
+            dispatch_factor = self.factor
+        if not all(math.isfinite(x) and x > 0 for x in (predicted, observed, dispatch_factor)):
             raise ValueError('Invalid memory observation')
-        # Never lower the safety factor based on a cheaper subsequent structure.
-        self.factor *= max(1, observed / predicted)
+        # Concurrent predictions can use the same, now stale, safety factor.
+        # Apply each observation to its own baseline exactly once.
+        self.factor = max(self.factor, dispatch_factor * (observed / predicted))
 
 
 def bootstrap_capacity(*,free,resident,predicted,observed,context,ceiling,useful_workers):
