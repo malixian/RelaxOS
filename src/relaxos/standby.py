@@ -54,7 +54,7 @@ class Standby:
             room -= max(0., required - resident)
         count = 0
         if (not self.disabled and p.axis == 'workers' and not p.cooldown and
-                p.reason not in ('pressure', 'hold_pressure', 'confirm', 'rollback') and
+                p.reason not in ('pressure', 'hold_pressure', 'hold_peak', 'confirm', 'rollback') and
                 not snapshot.get('pressure_level') and high < .8 * snapshot['total_gib']
                 and len(busy) == p.active):
             count = standby_target(

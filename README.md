@@ -17,6 +17,9 @@ The current implementation provides:
 - An optional CHGNet/Frechet adapter for the tested NVALCHEMI fork.
 - An [elastic MACE pool](docs/elastic-mace.md) that converts cuEq weights once
   per run and prewarms spare workers during relaxation when GPU headroom permits.
+- An optional [profile-guided scheduler](docs/joint-scheduler.md) for MACE and
+  MatRIS that adjusts concurrency, atom budgets and refill intervals using
+  measured relaxation throughput, batch fill and available GPU memory.
 
 ## System architecture
 

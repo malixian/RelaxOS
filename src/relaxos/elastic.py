@@ -4,6 +4,7 @@ import time
 from statistics import median
 
 from .adaptive import plan_cohort, forecast_cohort_peak
+from .joint import BatchMonitor, JointScheduler, resident_growth
 from .pool import AdaptivePool
 from .standby import Standby
 
@@ -84,7 +85,8 @@ class ElasticPool(AdaptivePool):
     waves = 1
     tune_refill = False
 
-    def __init__(self, *args, initial_workers=10, initial_atoms=512, max_standby=0, **kwargs):
+    def __init__(self, *args, initial_workers=10, initial_atoms=512, max_standby=0,
+                 performance=None, **kwargs):
         super().__init__(*args, **kwargs)
         if type(max_standby) is not int or max_standby < 0:
             raise ValueError('Expected a nonnegative standby limit')
@@ -94,6 +96,14 @@ class ElasticPool(AdaptivePool):
         self.rates = []
         self.work = 0
         self.reservation = 0.0
+        self.joint = JointScheduler(performance) if performance is not None else None
+        self.monitor = BatchMonitor()
+        self.worker_growth = {}
+
+    def _start(self):
+        started = time.perf_counter()
+        super()._start()
+        self.first_start_seconds = time.perf_counter()-started
 
     def _wait_in_wave(self, busy, pending, snapshot, pressure):
         if self.standby is None:
@@ -114,6 +124,11 @@ class ElasticPool(AdaptivePool):
     def _save_result(self, worker, message, plan, output):
         pressure = super()._save_result(worker, message, plan, output)
         metrics = message['result'].get('metrics', {})
+        if self.joint:
+            self.monitor.add(plan['max_atoms'], metrics, message['seconds'])
+            self.remaining_atoms -= sum(x['natoms'] for x in plan['items'])
+            worker['last_atoms'] = plan['max_atoms']
+            worker['last_allocated_gib'] = metrics.get('peak_allocated_gib') or 0.
         work = metrics.get('atom_steps') or sum(x['natoms'] for x in plan['items'])
         self.work += work
         self.rates.append(work / max(1e-6, message['seconds']))
@@ -153,12 +168,107 @@ class ElasticPool(AdaptivePool):
                               memory=response['memory'])
             per_worker = max(per_worker, self.startup_gib + config['predicted_gib'] * 1.25)
 
+    def _seed(self, pending, snap):
+        from functools import lru_cache
+        p = self.policy
+        self.remaining_atoms = sum(x['natoms'] for x in pending)
+        budget = min(snap['free_budget_gib'], .85*snap['total_gib']-snap['used_gib'])
+        window = pending[:self.lookahead]
+
+        @lru_cache(None)
+        def peak(cap):
+            return forecast_cohort_peak(window, cap, 1, self.model, lookahead=self.lookahead)
+
+        pair = self.joint.choose(self.ceiling, self.remaining_atoms, budget + self.startup_gib,
+                                 peak, self.startup_gib)
+        if pair:
+            p.active, p.atoms = pair
+            # Keep nominal targets inside the measured batch domain so trials
+            # can resume after pressure subsides. Dispatch can still pack less.
+            floor = min(b for _, b in self.joint.profile.points)
+            p.min_atoms, p.max_atoms = max(floor, p.atoms//2), p.atoms*2
+        else:
+            p.active = 1
+            p.atoms = max(pending[0]['natoms'], p.min_atoms)
+        self.emit('profile_choice', workers=p.active, atoms=p.atoms,
+                  source=('fallback' if not pair else 'history' if pair in self.joint.profile.history
+                          else 'static'), headroom_gib=budget, profile=self.joint.profile.gpu)
+
+    def _worker_increment(self, snap, forecast, cold):
+        """Forecast only storage missing from the next active set."""
+        p = self.policy
+        hot = p.active < len(self.workers)
+        residents = snap['residents']
+        # The model adapter requests 10% additional credit before live graphs.
+        graph = 1.10 * forecast
+        active_growth = sum(resident_growth(w, residents, graph, p.atoms)
+                            for w in self.workers[:p.active])
+        if hot:
+            candidate = self.workers[p.active]
+            resident = residents.get(candidate['process'].pid, 0.)
+            # Reuse a parked production worker even with max_standby=0.
+            # Its context and cache have already been counted on the board.
+            extra = .5 + resident_growth(candidate, residents, graph, p.atoms)
+        else:
+            resident = 0.
+            extra = max(cold, self.startup_gib + .5 + graph)
+        return dict(reuse_worker=hot, candidate_resident_gib=resident,
+                    active_growth_gib=active_growth, worker_increment_gib=extra+active_growth)
+
+    def _adjust(self, rate, snap, high, fits, pressure, tail, pending, jobs):
+        p = self.policy
+        used = high / snap['total_gib']
+        if not self.joint:
+            p.observe(rate, used, fits, tail=tail, pressure=pressure)
+            return {}
+        joint = self.joint
+        previous = joint.refill
+        mon = self.monitor
+        limited = jobs < p.active or mon.capacity < .98 * p.atoms * mon.calls
+        headroom = min(snap['free_budget_gib'], .85*snap['total_gib']-high)
+        growth = {}
+        if 'worker_increment_gib' in self.worker_growth:
+            growth['workers'] = self.worker_growth['worker_increment_gib']
+        # Freeze on an isolated cache spike only if it cleared at the barrier.
+        # The live lease gate, sustained pressure and repeated peaks still win.
+        transient = (.85 <= used < .88 and snap['used_gib'] < .8*snap['total_gib']
+                     and not (pressure or p.pressure_level or p.cooldown or joint.transient_peak))
+        joint.transient_peak = transient
+        if transient:
+            joint.proposals = []
+            p.reason = 'hold_peak'
+        elif pressure or used >= .85 or p.pressure_level or p.cooldown:
+            joint.reset()
+            p.observe(rate, used, False, tail=tail, pressure=pressure)
+        else:
+            upper = min(p.max_atoms, math.ceil(1.25*p.atoms))
+            if not tail and used < .8 and upper > p.atoms:
+                required = forecast_cohort_peak(pending[:self.lookahead*p.active], upper,
+                                                 p.active, self.model, lookahead=self.lookahead)
+                growth['atoms'] = sum(resident_growth(w, snap['residents'], 1.10*required, upper)
+                                      for w in self.workers[:p.active])
+            else:
+                upper = p.atoms
+            joint.observe(p, rate, fill=self.monitor.fill, refill_cost=self.monitor.refill_cost,
+                          mean_atoms=mon.mean_atoms if mon.calls else None, constrained=limited,
+                          tail=tail, allow_worker=fits and used < .8, headroom=headroom,
+                          growth_gib=growth,
+                          remaining=self.remaining_atoms, atom_limit=upper,
+                          cold_seconds=0. if p.active < len(self.workers) else self.cold_seconds)
+        return dict(fill=self.monitor.fill, mean_batch=self.monitor.mean_atoms,
+                    refill_cost=self.monitor.refill_cost, refill=previous,
+                    next_refill=joint.refill, proposals=joint.proposals, limited=limited,
+                    headroom_gib=headroom, growth_gib=growth, **self.worker_growth)
+
     def _schedule(self, pending, output):
         p = self.policy
         snap = self.resource.snapshot()
+        if self.joint:
+            self._seed(pending, snap)
         target = max(p.atoms, pending[0]['natoms'])
         plan = plan_cohort(pending, max(.01, snap['free_budget_gib']), self.model,
-                           atom_ceiling=target, cohort_batches=1, bound_items=True)
+                           atom_ceiling=target, cohort_batches=1, bound_items=True,
+                           lookahead=self.lookahead if self.joint else 64)
         if not plan:
             raise RuntimeError('Insufficient budget for initial batch')
         config = dict(max_atoms=plan['max_atoms'], refill=1, predicted_gib=plan['predicted_gib'])
@@ -173,7 +283,10 @@ class ElasticPool(AdaptivePool):
         p.active = min(p.active, useful, 1 + int(.85 * snap['free_budget_gib'] / per_worker))
         self.emit('bootstrap_target', target=p.active, predicted_peak_gib=forecast,
                   observed_peak_gib=first['memory']['peak_gib'], per_worker_gib=per_worker)
+        before_growth = time.perf_counter()
         self._grow(p.active, per_worker, plan['items'], config)
+        groups = max(1, math.ceil((len(self.workers)-1)/4))
+        self.cold_seconds = max(self.first_start_seconds, (time.perf_counter()-before_growth)/groups)
         p.active = len(self.workers)
         if self.standby:
             self.standby.probe, self.standby.config = plan['items'], config
@@ -185,6 +298,10 @@ class ElasticPool(AdaptivePool):
                                         1.25 * warm_peak * self.model.factor)
             self.rates.clear()
             self.work = 0
+            if self.joint:
+                self.monitor = BatchMonitor()
+                for w in self.workers[:p.active]:
+                    w['refill'].frequency = self.joint.refill
             old_active, old_atoms = p.active, p.atoms
             n = len(pending)
             start = time.perf_counter()
@@ -195,6 +312,8 @@ class ElasticPool(AdaptivePool):
                     raise RuntimeError('Next structure exceeds single-worker budget')
                 p.active -= 1
                 p.trial = None
+                if self.joint:
+                    self.joint.reset()
                 self.emit('reduce_for_memory', active=p.active)
                 continue
             if hasattr(self.resource, 'update_prediction'):
@@ -218,7 +337,11 @@ class ElasticPool(AdaptivePool):
             per_worker = self.startup_gib + max(forecast, 1.25 * self.reservation) + .5
             increment = per_worker
             worker_trial = p.axis == 'workers' and p.active < p.ceiling
-            if self.standby and worker_trial and p.active < len(self.workers):
+            self.worker_growth = {}
+            if self.joint and worker_trial and pending:
+                self.worker_growth = self._worker_increment(snap, forecast, per_worker)
+                increment = self.worker_growth['worker_increment_gib']
+            elif self.standby and worker_trial and p.active < len(self.workers):
                 # Both the context and the actual current reservation are
                 # already included in this board snapshot, even after a trim.
                 hot = self.workers[p.active]
@@ -233,7 +356,7 @@ class ElasticPool(AdaptivePool):
             # A slow tail can erase gains suggested by typical worker speeds.
             # Bound that estimate using actual wall time across this wave.
             rate = min(median(self.rates) * jobs, self.work / elapsed)
-            p.observe(rate, high / snap['total_gib'], fits, tail=tail, pressure=pressure)
+            extra = self._adjust(rate, snap, high, fits, pressure, tail, pending, jobs)
             if self.standby:
                 if p.active > old_active:
                     promoted = self.workers[p.active-1]
@@ -248,9 +371,11 @@ class ElasticPool(AdaptivePool):
             self.emit('epoch_done', active=old_active, next_active=p.active, rate=rate,
                       atom_target=old_atoms, next_atoms=p.atoms, reason=p.reason,
                       seconds=elapsed, completed=n-len(pending), remaining=len(pending),
-                      pressure=pressure, memory=snap, worker_budget_gib=per_worker)
+                      pressure=pressure, memory=snap, worker_budget_gib=per_worker, **extra)
             if not self.standby and p.active > len(self.workers) and pending:
                 self._grow(p.active, per_worker, plan['items'], config)
                 if len(self.workers) < p.active:
                     p.active = len(self.workers)
                     p.trial = None
+                    if self.joint:
+                        self.joint.reset()
