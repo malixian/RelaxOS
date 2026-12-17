@@ -2,43 +2,42 @@
 
 **Resource-aware GPU memory management for multi-process crystal relaxation.**
 
-RelaxOS coordinates GPU memory across independent relaxation workers using
-short-lived memory leases, graph-cost estimates, and cooperative cache reclamation.
-It is an experimental orchestration layer above the scientific optimizer and MLIP.
-
-The current implementation provides:
-
-- Single-counted accounting for resident caches and committed model peaks.
-- Reusable leases with a local fast path between model calls.
-- Blocking admission notifications instead of client retry polling.
-- NVML or HIP memory sampling and shared control flags.
-- [Automatic calibration](profiles/README.md) and hardware-specific performance profiles.
-- Pressure-triggered cache reclamation at completed model boundaries.
-- Targeted credit yield rather than interrupting every worker.
-- An optional CHGNet/Frechet adapter for the tested NVALCHEMI fork.
-- An [elastic MACE pool](docs/elastic-mace.md) that converts cuEq weights once
-  per run and prewarms spare workers during relaxation when GPU headroom permits.
-- An optional [profile-guided scheduler](docs/joint-scheduler.md) for MACE and
-  MatRIS that adjusts concurrency, atom budgets and refill intervals using
-  measured relaxation throughput, batch fill and available GPU memory.
+RelaxOS schedules crystal relaxations on one GPU. It selects how many
+workers run at once, how many atoms each can process per batch and how often
+each worker refills its batch. Each process owns a model instance. All
+processes share a GPU memory budget.
 
 ## System architecture
 
-![RelaxOS scheduler dispatching CIFs to GPU workers that share a memory budget managed by one lease server](docs/images/architecture.svg)
+The [automatic entry point](#automatic-configuration) runs on NVIDIA CUDA
+or Hygon HIP. Solid arrows show work and settings. Dashed arrows show
+feedback within a run and measurements saved for future runs.
 
-The [adaptive CHGNet pool](docs/adaptive-pool.md) and the
-[elastic MACE pool](docs/elastic-mace.md) use the same two control loops.
+![RelaxOS reuses or measures a performance profile, schedules CIF batches and coordinates persistent workers through one GPU memory manager.](docs/images/architecture.svg)
 
-- **Between rounds**, the scheduler uses graph features, measured throughput
-  and available GPU memory to choose the active worker count and each worker's
-  atom budget (`max_atoms`).
-- **During relaxation**, each worker reuses a valid memory lease or requests
-  one from the GPU's `LeaseServer`. The server samples GPU memory every 100 ms
-  through NVML on CUDA or PyTorch on HIP. Under pressure, workers can yield leases or release
-  unused cache between model calls.
+- **At startup**, RelaxOS looks in [`profiles/`](profiles/README.md) for a
+  matching GPU, software stack, model and checkpoint. If the profile is
+  missing, invalid or too small for the requested worker capacity, short
+  probes measure throughput and peak memory. On both paths the scheduler
+  checks available memory after warmup. It may activate fewer workers than
+  the profile recommends.
+- **Between rounds**, the [scheduler](docs/joint-scheduler.md) uses graph
+  size, throughput, batch fill, refill cost and memory pressure to adjust
+  the active worker count, `max_atoms` and `refill`. Graph estimates use atom
+  and edge counts, plus angles for CHGNet and MatRIS.
+- **Before each model call**, workers reuse valid memory leases or request new
+  ones from the GPU's `LeaseServer`. It samples memory every 100 ms through
+  NVML on CUDA or PyTorch on HIP. Under pressure it can queue requests and
+  ask individual workers to release unused cache between calls.
+- **As results arrive**, the scheduler checks crystal IDs against the assigned
+  inputs and writes production results to `results.jsonl`. Probes never
+  contribute result rows. After a successful run, RelaxOS updates
+  `profile.json` with eligible round measurements and the memory safety factor.
 
-As workers finish groups of crystals, the scheduler checks the result IDs
-against the assigned inputs and appends the rows to `results.jsonl`.
+The [adaptive CHGNet pool](docs/adaptive-pool.md) and
+[elastic MACE pool](docs/elastic-mace.md) also use the lease server. On CUDA,
+the MACE pool can share a single cuEq conversion across workers and prewarm
+standby processes when memory permits.
 
 ## Installation
 

@@ -1,85 +1,164 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 666" width="1160" height="666" role="img" aria-labelledby="title desc">
-  <title id="title">RelaxOS system architecture for a single GPU</title>
-  <desc id="desc">The scheduler uses CPU graph features and the GPU memory budget to
-    assign crystal structures to persistent workers. Workers return results and
-    timings to the scheduler. A lease server tracks GPU usage through NVML and
-    controls memory admission for MACE or CHGNet evaluations.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="958" viewBox="0 0 1160 958" role="img" aria-labelledby="title desc">
+  <title id="title">RelaxOS automatic scheduling on one GPU</title>
+  <desc id="desc">RelaxOS selects a performance profile by device, software and model.
+    It reuses a compatible profile or measures and saves new configurations.
+    A scheduler checks available memory and assigns CIFs to persistent workers.
+    After each round it can adjust concurrency, the atom budget and refill interval.
+    A lease server monitors the selected NVIDIA or Hygon GPU and controls memory
+    admission during model calls. The scheduler validates results and saves
+    selected measurements for future runs.</desc>
   <defs>
     <style>
-      text { font-family: "Segoe UI", Arial, sans-serif; fill: #18344e; }
-      .title { font-size: 27px; font-weight: 700; }
-      .body { font-size: 21px; }
-      .label { font-size: 20px; font-weight: 600; fill: #27548d; }
-      .signal { fill: #086b63; }
-      .light { fill: #fff; }
-      .detail { fill: #e0eefb; }
-      .flow, .feedback { fill: none; stroke-width: 3; }
-      .flow { stroke: #3267a8; marker-end: url(#forward); }
-      .feedback { stroke: #098277; stroke-dasharray: 8 5; marker-end: url(#return); }
-      .port { fill: #f4f7fb; stroke: #b9cadd; stroke-width: 2; }
+      text { font-family: "Segoe UI", Arial, sans-serif; font-size: 21px; fill: #314c64; }
+      .heading { font-size: 26px; font-weight: 700; fill: #122f49; }
+      .label { font-size: 19px; font-weight: 600; }
+      .mono { font-family: Consolas, "Liberation Mono", monospace; font-size: 20px; }
+      .on-dark { fill: #fff; }
+      .soft { fill: #deecff; }
+      .blue { fill: #235ba6; }
+      .teal { fill: #066d63; }
+      .violet { fill: #58419e; }
+      .panel { stroke-width: 1.8; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+      .flow, .back { fill: none; stroke-width: 3.2; }
+      .flow { stroke: #2d65b2; marker-end: url(#arrow); }
+      .back { stroke: #078074; stroke-dasharray: 8 5; marker-end: url(#return); }
     </style>
-    <marker id="forward" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0 0 12 6 0 12Z" fill="#3267a8"/>
+    <marker id="arrow" viewBox="0 0 12 12" markerWidth="13" markerHeight="13" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 12 6 0 12Z" fill="#2d65b2"/>
     </marker>
-    <marker id="return" viewBox="0 0 12 12" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0 0 12 6 0 12Z" fill="#098277"/>
+    <marker id="return" viewBox="0 0 12 12" markerWidth="13" markerHeight="13" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 12 6 0 12Z" fill="#078074"/>
     </marker>
   </defs>
-  <rect width="1160" height="666" fill="#fff"/>
+  <rect width="1160" height="958" fill="#fff" rx="14"/>
 
-  <!-- Input metadata and published results pass through the scheduler. -->
-  <g text-anchor="middle">
-    <rect class="port" x="24" y="24" width="246" height="148" rx="12"/>
-    <text class="title" x="147" y="69">CIF inputs</text>
-    <text class="body" x="147" y="110">Atoms and edges</text>
-    <text class="body" x="147" y="139">Angles for CHGNet</text>
-    <rect x="327" y="24" width="506" height="148" rx="12" fill="#153852"/>
-    <text class="title light" x="580" y="69">Pool scheduler</text>
-    <text class="body detail" x="580" y="110">Estimate memory from graph features</text>
-    <text class="body detail" x="580" y="139">Set active workers and per-worker atom limits</text>
-    <rect class="port" x="890" y="24" width="246" height="148" rx="12"/>
-    <text class="title" x="1013" y="69">Results</text>
-    <text class="body" x="1013" y="110">Energy and fmax</text>
-    <text class="body" x="1013" y="139">Convergence status</text>
-    <path class="flow" d="M271 98H324"/>
-    <path class="flow" d="M834 98H887"/>
+  <!-- Solid arrows carry work or settings. Dashed arrows carry responses. -->
+  <g transform="translate(26 19)" class="icon" color="#235ba6">
+    <path d="M18 0 35 10V30L18 40 1 30V10Z M1 10 18 20 35 10 M18 20V40"/>
+    <path d="M10 5 27 15V35 M27 5 10 15V35" stroke="#078074"/>
+  </g>
+  <text x="76" y="49" class="heading">RelaxOS</text>
+  <path d="M204 24V55" stroke="#b7c8dd" stroke-width="2"/>
+  <text x="223" y="48">One worker pool per GPU</text>
+  <path class="flow" d="M665 40H717"/>
+  <text x="730" y="47" class="label blue">Work and settings</text>
+  <path class="back" d="M962 40H1014"/>
+  <text x="1028" y="47" class="label teal">Feedback</text>
+
+  <!-- A hit still goes through the live startup check. Probes never publish CIF results. -->
+  <g id="profiles">
+    <rect class="panel" x="24" y="82" width="1112" height="150" rx="17" fill="#f6f4ff" stroke="#c8c0e9"/>
+    <g class="icon" transform="translate(52 107)" color="#654bb1">
+      <ellipse cx="15" cy="6" rx="14" ry="5"/>
+      <path d="M1 6V27C1 34 29 34 29 27V6 M1 16C1 23 29 23 29 16"/>
+    </g>
+    <text x="98" y="132" class="heading violet">Performance profiles</text>
+    <text x="52" y="171">GPU, software, model and weights</text>
+    <text x="52" y="202">Required worker capacity</text>
+    <path d="M440 105V209" stroke="#c8c0e9" stroke-width="2"/>
+    <rect x="465" y="104" width="131" height="44" rx="9" fill="#e6e0fa"/>
+    <rect x="465" y="166" width="131" height="44" rx="9" fill="#e6e0fa"/>
+    <text x="530" y="133" text-anchor="middle" class="label violet">Cache hit</text>
+    <text x="530" y="195" text-anchor="middle" class="label violet">Cache miss</text>
+    <text x="616" y="133">Reuse measured throughput and memory peaks.</text>
+    <text x="616" y="195">Run short probes and save measurements.</text>
+  </g>
+  <path class="flow" d="M418 233V298"/>
+  <text class="label blue" x="398" y="273" text-anchor="end">Candidate configurations</text>
+  <path class="back" d="M742 299V235"/>
+  <text class="label teal" x="762" y="273">Update the profile after the run</text>
+
+  <!-- The scheduler owns the input queue, reconfiguration and result validation. -->
+  <g id="scheduler">
+    <rect class="panel" x="24" y="302" width="246" height="184" rx="17" stroke="#bdcfe1" fill="#f6f9fc"/>
+    <g transform="translate(48 328)" class="icon" color="#41617e">
+      <path d="M2 1H19L28 10V33H2Z M19 1V10H28 M9 17H21 M9 24H18"/>
+    </g>
+    <text class="heading" x="89" y="354">CIF inputs</text>
+    <text x="48" y="395">CPU graph features</text>
+    <text x="48" y="428">Atoms, edges and</text>
+    <text x="48" y="459">angles if needed</text>
+    <path class="flow" d="M271 394H320"/>
+    <rect x="323" y="302" width="514" height="184" rx="17" fill="#123753"/>
+    <g class="icon" color="#90d9f4" transform="translate(436 323)">
+      <path d="M0 6H8M16 6H32M0 17H19M27 17H32M0 28H5M13 28H32"/>
+      <circle cx="12" cy="6" r="4"/><circle cx="23" cy="17" r="4"/><circle cx="9" cy="28" r="4"/>
+    </g>
+    <text x="481" y="347" class="heading on-dark">Adaptive scheduler</text>
+    <g text-anchor="middle">
+      <text x="580" y="385" class="soft">Check available memory at startup.</text>
+      <text x="580" y="415" class="soft">Retune after each round finishes.</text>
+      <g fill="#284f6c" stroke="#5d829b">
+        <rect x="348" y="435" width="158" height="36" rx="8"/>
+        <rect x="518" y="435" width="152" height="36" rx="8"/>
+        <rect x="682" y="435" width="130" height="36" rx="8"/>
+      </g>
+      <text x="427" y="460" class="label on-dark">Active workers</text>
+      <text x="594" y="460" class="mono on-dark">max_atoms</text>
+      <text x="747" y="460" class="mono on-dark">refill</text>
+    </g>
+    <path class="flow" d="M838 394H887"/>
+    <rect class="panel" x="890" y="302" width="246" height="184" rx="17" stroke="#bdcfe1" fill="#f6f9fc"/>
+    <g class="icon" transform="translate(914 328)" color="#41617e">
+      <rect x="1" y="1" width="30" height="32" rx="5"/>
+      <path d="m8 17 6 6 11-12"/>
+    </g>
+    <text class="heading" x="959" y="354">Results</text>
+    <text x="914" y="395" class="mono">results.jsonl</text>
+    <text x="914" y="428">Energy, fmax and</text>
+    <text x="914" y="459">convergence status</text>
   </g>
 
-  <!-- The pool changes the active set once the previous round drains. -->
-  <path class="feedback" d="M398 272V175"/>
-  <text class="label signal" text-anchor="end" x="379" y="217">Memory budget</text>
-  <text class="label signal" text-anchor="end" x="379" y="243">and pressure</text>
-  <path class="flow" d="M726 173V270"/>
-  <text class="label" text-anchor="end" x="707" y="217">CIFs and</text>
-  <text class="label" text-anchor="end" x="707" y="243">max_atoms</text>
-  <path class="feedback" d="M786 272V175"/>
-  <text class="label signal" x="805" y="217">Results, timings</text>
-  <text class="label signal" x="805" y="243">and memory peaks</text>
+  <path class="back" d="M385 580V489"/>
+  <text class="label teal" text-anchor="end" x="364" y="528">Memory budget</text>
+  <text class="label teal" text-anchor="end" x="364" y="556">and pressure</text>
+  <path class="flow" d="M724 487V578"/>
+  <text class="label blue" text-anchor="end" x="703" y="528">CIF batches</text>
+  <text class="label blue" text-anchor="end" x="703" y="556">and limits</text>
+  <path class="back" d="M800 580V489"/>
+  <text class="label teal" x="821" y="528">Results, timing, batch fill</text>
+  <text class="label teal" x="821" y="556">and memory peaks</text>
 
-  <!-- Lease exchange is independent of the scheduler's round boundaries. -->
-  <g text-anchor="middle">
-    <rect x="24" y="274" width="446" height="204" rx="12" fill="#ebf8f5" stroke="#67b5a9" stroke-width="2"/>
-    <text class="title signal" x="247" y="321">GPU memory manager</text>
-    <text class="body" x="247" y="365">Track reservations and leases</text>
-    <text class="body" x="247" y="399">Grant or queue requests</text>
-    <text class="body" x="247" y="433">Request cache release under pressure</text>
-    <rect x="690" y="274" width="446" height="204" rx="12" fill="#eef5ff" stroke="#85a9d6" stroke-width="2"/>
-    <text class="title" x="913" y="321">Persistent GPU workers</text>
-    <text class="body" x="913" y="365">One MACE or CHGNet model per worker</text>
-    <text class="body" x="913" y="399">NVALCHEMI batch sampling</text>
-    <text class="body" x="913" y="433">FIRE with the Fréchet cell filter</text>
-    <path class="flow" d="M688 345H473"/>
-    <text class="label" x="580" y="330">Lease requests</text>
-    <path class="feedback" d="M472 422H687"/>
-    <text class="label signal" x="580" y="407">Leases and flags</text>
+  <!-- A worker can reuse a lease across calls. Requests are separate from round feedback. -->
+  <g id="memory">
+    <rect class="panel" x="24" y="582" width="447" height="190" rx="17" fill="#ebf8f5" stroke="#80c4b8"/>
+    <g class="icon" transform="translate(53 605)" color="#08776b">
+      <path d="M17 1 31 7V17C31 26 23 32 17 35 11 32 3 26 3 17V7Z M10 18 15 23 24 13"/>
+    </g>
+    <text x="99" y="633" class="heading teal">GPU memory manager</text>
+    <text x="53" y="676">Track reservations and leases.</text>
+    <text x="53" y="710">Grant or queue memory requests.</text>
+    <text x="53" y="744">Request cache release under pressure.</text>
   </g>
+  <g id="workers">
+    <rect class="panel" x="689" y="582" width="447" height="190" rx="17" fill="#eff5ff" stroke="#99bae3"/>
+    <g class="icon" transform="translate(718 605)" color="#235ba6">
+      <path d="M1 9 18 1 35 9 18 17Z M1 18 18 26 35 18 M1 27 18 35 35 27"/>
+    </g>
+    <text x="767" y="633" class="heading blue">Persistent GPU workers</text>
+    <text x="718" y="676">One model per worker</text>
+    <text x="718" y="710">NVALCHEMI batch sampling</text>
+    <text x="718" y="744">FIRE with the Fréchet cell filter</text>
+  </g>
+  <text x="580" y="636" class="label blue" text-anchor="middle">Lease requests</text>
+  <path class="flow" d="M687 650H474"/>
+  <text x="580" y="711" class="label teal" text-anchor="middle">Grants and flags</text>
+  <path class="back" d="M473 725H686"/>
 
-  <!-- Each process has its own CUDA context on the same physical GPU. -->
-  <path class="feedback" d="M113 565V481"/>
-  <text class="label signal" x="134" y="518">NVML memory samples</text>
-  <text class="label signal" x="134" y="544">every 100 ms</text>
-  <path class="flow" d="M1047 480V563"/>
-  <text class="label" text-anchor="end" x="1026" y="530">CUDA operations</text>
-  <rect class="port" x="24" y="567" width="1112" height="75" rx="12"/>
-  <text class="title" x="580" y="614" text-anchor="middle">Shared NVIDIA GPU</text>
+  <!-- Both the sampler and the worker pool address the same physical accelerator. -->
+  <path class="back" d="M97 838V775"/>
+  <text x="118" y="812" class="label teal">Memory samples every 100 ms</text>
+  <path class="flow" d="M1063 774V837"/>
+  <text x="1042" y="812" text-anchor="end" class="label blue">Model and optimizer operations</text>
+  <g id="device" text-anchor="middle">
+    <rect class="panel" x="24" y="840" width="1112" height="96" rx="17" fill="#f6f9fc" stroke="#bdcfe1"/>
+    <text class="heading" x="299" y="878">NVIDIA CUDA</text>
+    <text x="299" y="913">NVML  ·  MACE (cuEq), CHGNet, MatRIS</text>
+    <path d="M580 841V935" stroke="#bdcfe1" stroke-width="1.8"/>
+    <circle cx="580" cy="888" r="24" fill="#fff" stroke="#bdcfe1" stroke-width="1.8"/>
+    <text x="580" y="895" class="label">or</text>
+    <text class="heading" x="861" y="878">Hygon HIP</text>
+    <text x="861" y="913">PyTorch HIP  ·  MACE (FastEq)</text>
+  </g>
 </svg>
