@@ -56,7 +56,8 @@ class JointScheduler:
     and dispatch, and the lease server admits the live graph on every forward.
     """
 
-    def __init__(self, performance):
+    def __init__(self, performance, *, match_supply=False):
+        self.match_supply = match_supply
         self.profile = performance
         self.observed = {}
         self.blocked = set()
@@ -71,9 +72,18 @@ class JointScheduler:
     def choose(self, ceiling, remaining, budget, graph_peak, startup):
         """Prefer comparable measured relaxation points to pure inference peaks."""
         measured, static = [], []
-        for workers, atoms in self.profile.points:
+        candidates = self.profile.points
+        if self.match_supply:
+            # A validated production trial can sit between two calibration rows.
+            # Keep interpolation available for subsequent online adjustments.
+            candidates = set(candidates).union(
+                key for key in self.profile.history if self.profile.predict(*key) is not None)
+        for workers, atoms in candidates:
             if (workers > ceiling or workers * atoms > remaining
                     or not self.profile.allowed(workers, atoms)):
+                continue
+            # Keep automatic choices consistent with the bootstrap supply cap.
+            if self.match_supply and workers > math.ceil(remaining/(4*atoms)):
                 continue
             key = workers, atoms
             estimate = self.profile.history.get(key) or self.profile.predict(*key)

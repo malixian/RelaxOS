@@ -76,7 +76,7 @@ class MACELease(LeaseClient):
                 super().close()
 
 
-def _make_model(client, cost, batched=False, *, cache_dir=None, rank=0, stats=None):
+def _make_model(client, cost, batched=False, *, checkpoint, cache_dir=None, rank=0, stats=None):
     # Importing NVALCHEMI can initialize Warp. Only run this in a GPU worker.
     import torch
     from nvalchemi.data import AtomicData, Batch
@@ -88,7 +88,7 @@ def _make_model(client, cost, batched=False, *, cache_dir=None, rank=0, stats=No
     class MACEFrechet(torch.nn.Module, BaseModelMixin):
         def __init__(self):
             super().__init__()
-            self.inner = load_mace(os.environ['MACE_CHECKPOINT'], directory=cache_dir,
+            self.inner = load_mace(checkpoint, directory=cache_dir,
                                    rank=rank, stats=stats)
             self.inner.model_config.active_outputs = {'energy', 'forces', 'stress'}
             self.model_config = ModelConfig(
@@ -168,6 +168,7 @@ class MACERunner(CHGNetRunner):
             self.model_stats = {}
             self.model = _make_model(
                 self.client, self.cost, context.get('batched_frechet', False),
+                checkpoint=context.get('checkpoint') or os.environ['MACE_CHECKPOINT'],
                 cache_dir=context.get('model_cache_dir'), rank=self.client.rank,
                 stats=self.model_stats)
             self.model_stats['model_init_seconds'] = time.perf_counter() - start
@@ -184,12 +185,8 @@ class MACERunner(CHGNetRunner):
         # The 10% cushion absorbs modest changes during variable-cell relaxation.
         self.model.estimate = 1.1 * _item_bound(items, self.cost)(config['max_atoms'])
         before = dict(self.client.stats)
-        counters = ('num_ooms', 'num_alloc_retries')
         cuda = self.torch.cuda
-        previous = cuda.memory_stats()
         result = super().run(items, config)
-        current = cuda.memory_stats()
-        result['metrics'].update({k: current.get(k, 0)-previous.get(k, 0) for k in counters})
         result['metrics'].update(
             atom_steps=self.client.stats['graph_atoms_total']-before['graph_atoms_total'],
             peak_reserved_gib=cuda.max_memory_reserved()/2**30,

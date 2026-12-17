@@ -5,6 +5,11 @@ import gc
 import time
 
 
+def allocator_deltas(before, after):
+    """Report allocator pressure for this probe or cohort, excluding older work."""
+    return {k: after.get(k, 0)-before.get(k, 0) for k in ('num_ooms', 'num_alloc_retries')}
+
+
 class CHGNetRunner:
     def __init__(self, context):
         import torch
@@ -109,6 +114,7 @@ class CHGNetRunner:
                                  convergence_hook=ConvergenceHook.from_fmax(.1))
         stage = Stage([(0, fire)], sampler=sampler, sinks=[Sink()], refill_frequency=config['refill'])
         before = dict(self.client.stats)
+        previous = torch.cuda.memory_stats()
         torch.cuda.reset_peak_memory_stats()
         begun = time.perf_counter()
         stage.run()
@@ -117,8 +123,9 @@ class CHGNetRunner:
         calls = self.client.stats['model_calls']-before['model_calls']
         atoms_seen = self.client.stats.get('graph_atoms_total', 0)-before.get('graph_atoms_total', 0)
         lease_wait = self.client.stats['lease_wait_seconds']-before['lease_wait_seconds']
-        metrics = dict(refill_fraction=min(1, refill_seconds/max(seconds, 1e-9)),
+        metrics = dict(atom_steps=atoms_seen, refill_fraction=min(1, refill_seconds/max(seconds, 1e-9)),
             occupancy=min(1, atoms_seen/max(1, calls*config['max_atoms'])),
             pressure=lease_wait > seconds*.1, peak_allocated_gib=torch.cuda.max_memory_allocated()/2**30,
             model_calls=calls, lease_wait_seconds=lease_wait, iterations=stage.step_count)
+        metrics.update(allocator_deltas(previous, torch.cuda.memory_stats()))
         return dict(rows=rows, metrics=metrics)

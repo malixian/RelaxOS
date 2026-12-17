@@ -17,6 +17,9 @@ def _worker_main(connection, factory, context, environment):
     runner = None
     try:
         os.environ.update(environment)
+        if 'RELAXOS_EXPECTED_DEVICE_UUID' in environment:
+            from .gpu import verify_worker_device
+            verify_worker_device()
         os.environ.setdefault('OMP_NUM_THREADS', '1')
         os.environ.setdefault('MKL_NUM_THREADS', '1')
         module, name = factory.split(':', 1)

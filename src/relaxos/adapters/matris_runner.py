@@ -1,8 +1,8 @@
 """MatRIS 4M with live NVALCHEMI graphs, FIRE and batched Frechet cell forces.
 
 The controller can import graph_metadata and matris_cost without initializing
-CUDA. Use the same cost for GPUResource and ElasticPool. MATRIS_CHECKPOINT
-selects a local MatRIS checkpoint in each worker.
+CUDA. Use the same cost for GPUResource and ElasticPool. Legacy launchers
+can supply the local checkpoint via MATRIS_CHECKPOINT.
 """
 
 import os
@@ -14,6 +14,12 @@ from .mace_runner import MACELease, MACERunner
 
 PAIR_CUTOFF = 6.0
 LINE_CUTOFF = 4.0
+
+
+def matris_options():
+    """Resolve the same defaults for profile identity and legacy workers."""
+    return dict(mode=os.environ.get('MATRIS_MODE', 'fast'),
+                graph_backend=os.environ.get('MATRIS_GRAPH_BACKEND', 'cuda'))
 
 
 def matris_cost():
@@ -60,7 +66,7 @@ def _evaluate(model, graphs, client, cost, **kwargs):
     return model(graphs, task='efs', **kwargs)
 
 
-def _make_model(client, cost, stats):
+def _make_model(client, cost, stats, *, checkpoint, mode, graph_backend):
     import torch
     from ase import units
     from nvalchemi.models.base import BaseModelMixin, ModelConfig
@@ -88,11 +94,9 @@ def _make_model(client, cost, stats):
     class MatRISFrechet(torch.nn.Module, BaseModelMixin):
         def __init__(self):
             super().__init__()
-            mode = os.environ.get('MATRIS_MODE', 'fast')
-            backend = os.environ.get('MATRIS_GRAPH_BACKEND', 'cuda')
             self.inner = MatRISWrapper.from_checkpoint(
-                model_name=os.environ['MATRIS_CHECKPOINT'], device='cuda:0',
-                mode=mode, graph_backend=backend, skin=0.0).eval()
+                model_name=checkpoint, device='cuda:0',
+                mode=mode, graph_backend=graph_backend, skin=0.0).eval()
             if (self.inner.cutoff, self.inner.line_cutoff) != (PAIR_CUTOFF, LINE_CUTOFF):
                 raise ValueError('MatRIS checkpoint cutoffs disagree with graph metadata')
             base = self.inner.model
@@ -105,7 +109,7 @@ def _make_model(client, cost, stats):
                 autograd_outputs=frozenset(), autograd_inputs=frozenset(),
                 required_inputs=frozenset({'cell'}), supports_pbc=True, needs_pbc=True,
                 neighbor_config=None)
-            stats.update(model_cache='disabled', mode=mode, graph_backend=backend,
+            stats.update(model_cache='disabled', mode=mode, graph_backend=graph_backend,
                          pairwise_cutoff=self.inner.cutoff,
                          three_body_cutoff=self.inner.line_cutoff)
 
@@ -148,7 +152,8 @@ class MatRISRunner(MACERunner):
     def __init__(self, context):
         if not context.get('batched_frechet', True):
             raise ValueError('MatRIS requires batched_frechet=True')
-        if not os.environ.get('MATRIS_CHECKPOINT'):
+        checkpoint = context.get('checkpoint') or os.environ.get('MATRIS_CHECKPOINT')
+        if not checkpoint:
             raise ValueError('Supply a local MATRIS_CHECKPOINT')
         import torch
 
@@ -164,7 +169,9 @@ class MatRISRunner(MACERunner):
                 raise ValueError('MatRIS requires an angle-aware estimator; use matris_cost()')
             start = time.perf_counter()
             self.model_stats = {}
-            self.model = _make_model(self.client, self.cost, self.model_stats)
+            options = context.get('matris_options') or matris_options()
+            self.model = _make_model(self.client, self.cost, self.model_stats,
+                                     checkpoint=checkpoint, **options)
             self.model_stats['model_init_seconds'] = time.perf_counter() - start
             self.client.stats.update(self.model_stats)
         except BaseException:

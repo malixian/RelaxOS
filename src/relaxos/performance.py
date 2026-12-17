@@ -90,6 +90,11 @@ class PerformanceModel:
     def from_files(cls, profile, model='mace', history=None):
         """Read profile.json and optionally a single combined.csv from the same model."""
         data = json.loads(Path(profile).read_text(encoding='utf-8-sig'))
+        return cls.from_data(data, model, history)
+
+    @classmethod
+    def from_data(cls, data, model='mace', history=None):
+        """Validate the same schema for file-based and automatically collected points."""
         if not isinstance(data, dict) or not isinstance(data.get('entries'), list):
             raise ValueError('Expected a profile object with an entries array')
         gpu = data.get('gpu')

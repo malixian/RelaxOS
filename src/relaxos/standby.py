@@ -43,7 +43,7 @@ class Standby:
     def _plan(self, busy, pending, snapshot):
         pool, p = self.pool, self.pool.policy
         high = max(snapshot['used_gib'], snapshot.get('peak_used_gib', 0))
-        room = min(snapshot['free_budget_gib'], .85 * snapshot['total_gib'] - high)
+        room = p.guard.room(snapshot, high)
         # Allow every dispatched process to reach its projected peak before
         # considering a standby. Its current reservation is already on board.
         for w, plan, _ in busy.values():
@@ -55,7 +55,7 @@ class Standby:
         count = 0
         if (not self.disabled and p.axis == 'workers' and not p.cooldown and
                 p.reason not in ('pressure', 'hold_pressure', 'hold_peak', 'confirm', 'rollback') and
-                not snapshot.get('pressure_level') and high < .8 * snapshot['total_gib']
+                not snapshot.get('pressure_level') and high < p.guard.growth_limit * snapshot['total_gib']
                 and len(busy) == p.active):
             count = standby_target(
                 limit=self.limit, active=p.active, available_slots=p.ceiling-p.active,

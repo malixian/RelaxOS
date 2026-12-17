@@ -11,7 +11,8 @@ The current implementation provides:
 - Single-counted accounting for resident caches and committed model peaks.
 - Reusable leases with a local fast path between model calls.
 - Blocking admission notifications instead of client retry polling.
-- Background NVML sampling and shared control flags.
+- NVML or HIP memory sampling and shared control flags.
+- [Automatic calibration](profiles/README.md) and hardware-specific performance profiles.
 - Pressure-triggered cache reclamation at completed model boundaries.
 - Targeted credit yield rather than interrupting every worker.
 - An optional CHGNet/Frechet adapter for the tested NVALCHEMI fork.
@@ -33,7 +34,7 @@ The [adaptive CHGNet pool](docs/adaptive-pool.md) and the
   atom budget (`max_atoms`).
 - **During relaxation**, each worker reuses a valid memory lease or requests
   one from the GPU's `LeaseServer`. The server samples GPU memory every 100 ms
-  through NVML. Under pressure, workers can yield their leases or release
+  through NVML on CUDA or PyTorch on HIP. Under pressure, workers can yield leases or release
   unused cache between model calls.
 
 As workers finish groups of crystals, the scheduler checks the result IDs
@@ -41,9 +42,9 @@ against the assigned inputs and appends the rows to `results.jsonl`.
 
 ## Installation
 
-Use Python 3.10+; GPU execution requires Linux, an NVIDIA GPU and a compatible
-CUDA-enabled PyTorch installation. The tested GPU environment used Python 3.12,
-PyTorch 2.13.0+cu130 and H100 80GB.
+Use Python 3.10+ on Linux with a compatible PyTorch build. The automatic entry
+point supports NVIDIA CUDA and Hygon HIP. The original CUDA setup used Python
+3.12, PyTorch 2.13.0+cu130 and an H100 80GB.
 
 ```bash
 git clone https://github.com/malixian/RelaxOS.git
@@ -51,7 +52,7 @@ cd RelaxOS
 python -m pip install -e .
 ```
 
-Install the GPU dependencies in the same environment as your relaxation worker:
+For CUDA, install GPU dependencies in your worker environment.
 
 ```bash
 python -m pip install -e '.[gpu]'
@@ -60,7 +61,24 @@ python -m pip install -e '.[gpu]'
 The CHGNet adapter additionally requires CHGNet and a NVALCHEMI installation that
 provides `nvalchemi.models.chgnet_frechet.CHGNetFrechet`. The tested implementation
 was [malixian/nvalchemi-toolkit at b42edc8](https://github.com/malixian/nvalchemi-toolkit/tree/b42edc839bd388bd2f27d69267f7636bbd0e438b).
-Install the appropriate CUDA PyTorch build and scientific backend for your system.
+For Hygon, keep the vendor HIP PyTorch build and follow the
+[FastEq and native neighbor setup](profiles/README.md#hip-setup).
+
+## Automatic configuration
+
+In an environment with the appropriate NVALCHEMI fork and model installed,
+run the same command on either platform.
+
+```bash
+python -m relaxos.run --model mace --checkpoint /models/mace.model \
+  --input-dir /data/structures_cif --gpu 0 --output runs/first
+```
+
+The first run measures disposable short relaxations on the selected device.
+For a second run, supply a fresh output directory. Matching devices reuse
+measurements from [profiles/](profiles/README.md). Only the production run
+writes crystal results. Use `--refresh-profile` for a new calibration.
+The original `run_mace` and `run_chgnet` commands retain their defaults.
 
 ## Integration
 

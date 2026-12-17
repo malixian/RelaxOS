@@ -14,3 +14,6 @@ outputs/
 *.bin
 .env
 .DS_Store
+/hip_cache/
+/profiles/*/
+/profiles/*.tmp
